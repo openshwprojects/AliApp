@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Package a built AliApp application as release files in bin:
+"""Package a built AliApp application as release files in bin/ (git-ignored:
+the online build, .github/workflows/build.yml, makes the published ones):
 the 4 MiB flash image (base/dump_maciej.bin with the new main code; .bin for
 a programmer, and the same bytes as .abs, the USB upgrade file the box's
 original application flashes from a FAT32 stick), the UART payload
@@ -9,8 +10,7 @@ payload and README_UART.txt), with fixed timestamps so the same inputs give
 the same bytes.
 
   python build.py --version v4 --demo
-  python tools/aliapp_release.py --version v4 --app build/v4/app.bin \\
-      --readme bin/README_UART_v4.txt
+  python tools/aliapp_release.py --version v4 --app build/v4/app.bin
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import aliapp_image                                  # noqa: E402
 
 BIN = ROOT / "bin"
+README_UART = ROOT / "docs" / "README_UART.txt"     # the ZIP's instructions
 BANNER = "ELEKTRODA ALI M3801 TEST"
 ZIP_TIME = (2026, 11, 12, 12, 0, 0)
 
@@ -427,7 +428,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True)
     parser.add_argument("--app", type=Path, required=True, help="the built application (app.bin)")
-    parser.add_argument("--readme", type=Path, required=True, help="the ZIP's README_UART.txt (ASCII)")
+    parser.add_argument("--readme", type=Path, default=README_UART,
+                        help="the ZIP's README_UART.txt (ASCII; default docs/README_UART.txt)")
     parser.add_argument("--out-dir", type=Path, default=BIN)
     args = parser.parse_args()
     manifest = release(args.version, args.app, args.readme, args.out_dir)

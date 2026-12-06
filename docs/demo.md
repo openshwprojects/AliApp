@@ -1108,7 +1108,7 @@ ZIP byte-for-byte reproducible):
 
 ```powershell
 python build.py --version v4 --demo
-python tools/aliapp_release.py --version v4 --app build/v4/app.bin --readme bin/README_UART_v4.txt
+python tools/aliapp_release.py --version v4 --app build/v4/app.bin
 ```
 
 `tests/run_dump_maciej_demo_v4.py` (default suite, about eight minutes with

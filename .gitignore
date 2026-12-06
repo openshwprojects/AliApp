@@ -1,6 +1,9 @@
 __pycache__/
-# build.py's output (build/VERSION/: app.bin, app.elf, app.map, objects) and the CI's packaging folder
+# build.py's output (build/VERSION/: app.bin, app.elf, app.map, objects), the release files
+# tools/aliapp_release.py writes (bin/; the online build makes them: .github/workflows/build.yml) and the
+# CI's packaging folder
 /build/
+/bin/
 /dist/
 
 # PC test harnesses and box tools of the players (A/B runs against an older copy of a core, random-state

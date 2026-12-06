@@ -10,7 +10,10 @@ Forum thread: https://www.elektroda.pl/rtvforum/topic4188056.html (Polish).
 It was split out of AliSimulator, the emulator it was written and tested in (2026-12-06). AliSimulator
 keeps the released images in its `firmware/maciej_app/bin/` and the emulator tests that boot them.
 
-## Files to flash (`bin/`)
+## Files to flash
+
+The online build makes them (see below): the Actions run's artifact, or a release for a pushed tag. A local
+build writes the same files into `bin/` (git-ignored).
 
 Only for M3801 / S3811 boards with this 4 MiB flash layout (the Opticum HD N2's, `base/dump_maciej.bin`).
 Other ALi chips (M3501, M3602, ...) need images of their own.
@@ -23,8 +26,9 @@ Other ALi chips (M3501, M3602, ...) need images of their own.
 | `AliApp_M3801_uart.zip` | the UART kit: updater, payload, `README_UART.txt` | as above, on a PC without this repository |
 | `AliApp_M3801.json` | manifest: sizes, addresses, SHA-256, commands | -- |
 
-The v2 and v3 files are the small first applications (`app.c`), under their first names
-(`elektroda_ali_m3801_maciej_v2.*`, `maciej_uart_v2.zip`, ...).
+The v2 and v3 releases (the small first application, `app.c`) and the v4 from before the split stay in
+AliSimulator's `firmware/maciej_app/bin/` under their first names (`elektroda_ali_m3801_maciej_vN.*`,
+`maciej_uart_vN.zip`).
 
 ### USB upgrade from the original menu
 
@@ -49,13 +53,14 @@ A little-endian MIPS GCC with its binutils (`mipsel-none-elf-` or `mipsel-linux-
 ```powershell
 $env:MIPS_CROSS_COMPILE = 'W:\TOOLS\g++-mipsel-none-elf-15.2.0\bin\mipsel-none-elf-'
 python build.py --version v4 --demo
-python tools/aliapp_release.py --version v4 --app build/v4/app.bin --readme bin/README_UART_v4.txt
+python tools/aliapp_release.py --version v4 --app build/v4/app.bin
 ```
 
 `build.py` writes `build/v4/app.bin` (with the ELF and the map); `aliapp_release.py` packs it into
-`base/dump_maciej.bin` and writes the five files of the table into `bin/` (`--out-dir` for elsewhere).
-With GCC 15.2.0 (`mipsel-none-elf`) the build reproduces `bin/`'s files byte for byte (application
-SHA-256 `dd9567dd...`, flash `75e4f03d...`). The v4 released before the split as
+`base/dump_maciej.bin` and writes the five files of the table into `bin/` (`--out-dir` for elsewhere),
+the ZIP with `docs/README_UART.txt` as its instructions. Both steps are deterministic: with GCC 15.2.0
+(`mipsel-none-elf`) this source gives application SHA-256 `dd9567dd...`, flash `75e4f03d...`, every
+time. The v4 released before the split as
 `elektroda_ali_m3801_maciej_v4.*` (application `20805cec...`) is the same program with the old banner
 (`ELEKTRODA ALI M3801 TEST FOR MACIEJ`) and the old tool names in three of its messages; AliSimulator
 keeps it for its tests.
@@ -65,7 +70,7 @@ keeps it for its tests.
 `.github/workflows/build.yml` builds and packages v4 on every push (Ubuntu 24.04, its
 `gcc-mipsel-linux-gnu`): the run's `AliApp_M3801-<commit>` artifact holds the five files plus `build.json`
 and `SHA256SUMS.txt`. A pushed tag `v*` also publishes them as a GitHub release. The compiler differs from
-the local one, so the online images' bytes differ from `bin/`'s.
+the local one, so the online images' bytes differ from a local GCC 15 build's.
 
 ## Layout
 
@@ -73,7 +78,8 @@ the local one, so the online images' bytes differ from `bin/`'s.
 - `demo/`: the v4 demo; `app.c`: the small v1-v3 application
 - `bearssl/`: BearSSL 0.6 for `wget https://` and the browser (MIT, `bearssl/LICENSE.txt`)
 - `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image the demo is packed into
-- `bin/`: released files; `docs/demo.md`: the description
+- `docs/`: `demo.md` (the description), `README_UART.txt` (the UART kit's instructions)
+- `bin/`: a local release's files (git-ignored)
 - `tools/`: `aliapp_release.py` (packaging), `aliapp_image.py` (the flash chunk format),
   `aliapp_uart.py` (UART updater), `aliapp_netload.py`, `tls_anchors.py`, `gen_web_font.py`,
   `cps_pack.py`, `s16_pack.py`

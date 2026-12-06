@@ -63,8 +63,7 @@ jobs:
 
       - name: Package the flash image, USB upgrade file and UART kit
         run: |
-          python tools/aliapp_release.py --version v4 --app build/v4/app.bin \
-              --readme bin/README_UART_v4.txt --out-dir dist
+          python tools/aliapp_release.py --version v4 --app build/v4/app.bin --out-dir dist
           cp build/v4/build.json dist/build.json
           cd dist && sha256sum -- *.bin *.abs *.json *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
 
