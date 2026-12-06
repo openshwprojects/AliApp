@@ -1,0 +1,83 @@
+# AliApp
+
+A bare-metal C application for ALi M3801 DVB-T set-top boxes (S3811 silicon: the Opticum HD N2 and the
+Comsat TE 1050 HD), started by the box's own bootloader in place of its TV application: a command line on
+the UART and over telnet, a TV picture over HDMI, the front panel or buttons, the remote control, a USB host
+(keyboards, mice, hubs, disks, Ethernet adapters, an LTE modem), TCP/IP (DHCP, HTTP / HTTPS, FTP, SMB, a web
+page), a web browser and the players. No SDK, no RTOS. What it does and how: [docs/demo.md](docs/demo.md).
+Forum thread: https://www.elektroda.pl/rtvforum/topic4188056.html (Polish).
+
+It was split out of AliSimulator, the emulator it was written and tested in (2026-12-06). AliSimulator
+keeps the released images in its `firmware/maciej_app/bin/` and the emulator tests that boot them.
+
+## Files to flash (`bin/`)
+
+Only for M3801 / S3811 boards with this 4 MiB flash layout (the Opticum HD N2's, `base/dump_maciej.bin`).
+Other ALi chips (M3501, M3602, ...) need images of their own.
+
+| File | What it is | How it gets onto the box |
+| --- | --- | --- |
+| `AliApp_M3801.abs` | the whole 4 MiB flash image | USB stick, the box's original firmware upgrade menu |
+| `AliApp_M3801.bin` | the same bytes | an external SPI flash programmer |
+| `AliApp_M3801.maincode.bin` | only the main code chunk (at `0x50000`) | the box's UART bootloader: `tools/aliapp_uart.py` |
+| `AliApp_M3801_uart.zip` | the UART kit: updater, payload, `README_UART.txt` | as above, on a PC without this repository |
+| `AliApp_M3801.json` | manifest: sizes, addresses, SHA-256, commands | -- |
+
+The v2 and v3 files are the small first applications (`app.c`), under their first names
+(`elektroda_ali_m3801_maciej_v2.*`, `maciej_uart_v2.zip`, ...).
+
+### USB upgrade from the original menu
+
+The box's original application takes a whole flash image as its firmware upgrade file: maciej_333 found
+that renaming the image to `*.abs` and copying it onto a FAT32 USB stick is enough, and flashed v2 that way
+(elektroda.pl topic 4188056, post #45, 2026-11-28; he put v4 on with a programmer afterwards).
+
+1. Copy `AliApp_M3801.abs` to a FAT32 USB stick.
+2. On the box, still running its original firmware, start the software upgrade from USB and pick the file.
+3. Leave the box powered until it restarts.
+
+The `.abs` rewrites the whole flash: bootloader, HDCP key chunk and settings become the Opticum HD N2's
+from `base/dump_maciej.bin`, the main code becomes the demo. Not tried here through USB, and not with v4
+by anyone yet. Once the demo runs, the original menu is gone: later updates go through the UART
+(`tools/aliapp_uart.py`), the network (`tools/aliapp_netload.py`, the demo's port 6464) or a programmer.
+
+## Build locally
+
+A little-endian MIPS GCC with its binutils (`mipsel-none-elf-` or `mipsel-linux-gnu-`): on PATH, in
+`MIPS_CROSS_COMPILE`, or `--cross-prefix`. Python 3.
+
+```powershell
+$env:MIPS_CROSS_COMPILE = 'W:\TOOLS\g++-mipsel-none-elf-15.2.0\bin\mipsel-none-elf-'
+python build.py --version v4 --demo
+python tools/aliapp_release.py --version v4 --app build/v4/app.bin --readme bin/README_UART_v4.txt
+```
+
+`build.py` writes `build/v4/app.bin` (with the ELF and the map); `aliapp_release.py` packs it into
+`base/dump_maciej.bin` and writes the five files of the table into `bin/` (`--out-dir` for elsewhere).
+With GCC 15.2.0 (`mipsel-none-elf`) the build reproduces `bin/`'s files byte for byte (application
+SHA-256 `6259c416...`, flash `6b02ea46...`). The v4 released before the split as
+`elektroda_ali_m3801_maciej_v4.*` (application `20805cec...`) is the same program with the old tool names
+in three of its messages; AliSimulator keeps it for its tests.
+
+## Online build
+
+`.github/workflows/build.yml` builds and packages v4 on every push (Ubuntu 24.04, its
+`gcc-mipsel-linux-gnu`): the run's `AliApp_M3801-<commit>` artifact holds the five files plus `build.json`
+and `SHA256SUMS.txt`. A pushed tag `v*` also publishes them as a GitHub release. The compiler differs from
+the local one, so the online images' bytes differ from `bin/`'s.
+
+## Layout
+
+- `build.py`, `start.S`, `link.ld`: the build (MIPS32, o32, soft float, loaded and started at `0x80000200`)
+- `demo/`: the v4 demo; `app.c`: the small v1-v3 application
+- `bearssl/`: BearSSL 0.6 for `wget https://` and the browser (MIT, `bearssl/LICENSE.txt`)
+- `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image the demo is packed into
+- `bin/`: released files; `docs/demo.md`: the description
+- `tools/`: `aliapp_release.py` (packaging), `aliapp_image.py` (the flash chunk format),
+  `aliapp_uart.py` (UART updater), `aliapp_netload.py`, `tls_anchors.py`, `gen_web_font.py`,
+  `cps_pack.py`, `s16_pack.py`
+- `hosttest/`: the players' PC test kit and box tools (git-ignored)
+
+`demo/gen_video_init.py` and `demo/gen_ir_keys.py` record from the original firmware in the emulator: they
+need an AliSimulator checkout (`ALISIM_DIR`, else `../AliSimulator`). AliSimulator's
+`tests/run_dump_maciej_demo_v4.py` rebuilds the demo from this repository when `ALIAPP_DIR` points here.

@@ -1,0 +1,78 @@
+/* web_fetch.h: HTTP/1.1, HTTPS (BearSSL TLS 1.2 + session resumption + ALPN,
+   with optional TLS-1.3 gateway fallback), chunked transfer decoding,
+   gzip/deflate decompression, cookies, local disk files, and data:/about: URLs.
+   Zero static .bss: state and 8 MB receive/decompress buffers live at WGET_PHYS. */
+#ifndef DEMO_WEB_FETCH_H
+#define DEMO_WEB_FETCH_H
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef signed int s32;
+
+#define WEB_URL_MAX      1024
+#define WEB_TYPE_MAX     96
+#define WEB_CHARSET_MAX  32
+#define WEB_WHY_MAX      128
+
+enum {
+    WEB_PROXY_OFF    = 0,   /* Direct BearSSL TLS 1.2 on the box */
+    WEB_PROXY_AUTO   = 1,   /* Direct TLS 1.2 first; gateway fallback on TLS 1.3 / cert-alg rejection */
+    WEB_PROXY_ALWAYS = 2    /* Route all HTTP/HTTPS requests through the gateway */
+};
+
+struct web_request {
+    const char *url;
+    const char *method;         /* "GET" (0 defaults to GET) or "POST" */
+    const char *referer;        /* optional Referer URL */
+    const char *accept;         /* optional Accept header override */
+    const char *content_type;   /* for POST: e.g. "application/x-www-form-urlencoded" */
+    const u8   *body;           /* optional POST payload */
+    u32         body_len;
+    u32         max_bytes;      /* 0 -> default (4 MB) */
+    int         check_cert;     /* 1: verify X.509 against Mozilla roots + NTP clock; 0: skip check */
+};
+
+struct web_response {
+    int   status;                       /* HTTP status (200, 404, ...) or 200 for local/data/about */
+    int   used_tls;                     /* 1: fetched over HTTPS */
+    int   cert_checked;                 /* 1: X.509 chain verified */
+    int   used_proxy;                   /* 1: fetched via HTTPS gateway */
+    int   reused_conn;                  /* 1: reused HTTP/1.1 Keep-Alive connection */
+    u32   elapsed_ms;
+    char  final_url[WEB_URL_MAX];       /* URL after redirects */
+    char  content_type[WEB_TYPE_MAX];   /* lowercase MIME type, e.g. "text/html" */
+    char  charset[WEB_CHARSET_MAX];     /* lowercase charset if given, e.g. "utf-8", "iso-8859-2" */
+    char  tls_summary[80];              /* e.g. "TLS 1.2, ECDHE_ECDSA_WITH_CHACHA20_POLY1305" */
+    char  why[WEB_WHY_MAX];             /* "" on success, human-readable error on failure */
+    u8   *data;                         /* NUL-terminated response bytes in high RAM (valid until next fetch) */
+    u32   len;
+};
+
+void web_fetch_init(void);
+void web_fetch_close_idle(void);
+void web_fetch_set_poll(int (*poll_fn)(void));
+void web_fetch_set_proxy(const char *host, u16 port, int mode);
+void web_fetch_get_proxy(char *host, int host_cap, u16 *port, int *mode);
+
+/* Normalize user input ("example.com", "4:/index.html", "search terms") into a full URL */
+void web_url_from_input(const char *input, char *out, int cap);
+
+/* Resolve `href` relative to `base_url` into `out` (1 ok, 0 invalid/too long) */
+int web_url_resolve(const char *base_url, const char *href, char *out, int cap);
+
+/* Extract hostname from URL into `host` */
+void web_url_host(const char *url, char *host, int cap);
+
+/* Percent-encode form component (`space_plus`: 1 encodes ' ' as '+') */
+int web_url_encode(const char *s, char *out, int cap, int space_plus);
+
+/* Cookie access for document.cookie & HTTP headers */
+void web_cookie_clear(void);
+void web_cookie_set(const char *url, const char *set_cookie_line);
+int  web_cookie_header(const char *url, char *out, int cap);
+
+/* Execute synchronous (poll-driven) fetch; returns 1 if response data was obtained, 0 on error */
+int web_fetch(const struct web_request *req, struct web_response *resp);
+
+#endif
