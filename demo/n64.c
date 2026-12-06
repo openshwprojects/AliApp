@@ -677,7 +677,9 @@ static void rdp_draw_tri(const struct n64_vtx *v0, const struct n64_vtx *v1, con
     s32 s0 = v0->s,  s1 = v1->s,  s2 = v2->s;
     s32 t0 = v0->t,  t1 = v1->t,  t2 = v2->t;
     u32 csiz = S.color_img_siz;
-    struct rdp_tex_setup ts;
+    /* (filled and read only when textured; the zeros quiet GCC 12's -Wmaybe-uninitialized, which cannot
+       follow that -- a few stores a triangle) */
+    struct rdp_tex_setup ts = {0};
     if (textured) rdp_prepare_tile(tile_id, &ts);
 
     for (int y = min_y; y <= max_y; y++) {

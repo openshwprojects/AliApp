@@ -58,9 +58,8 @@ python tools/aliapp_release.py --version v4 --app build/v4/app.bin
 
 `build.py` writes `build/v4/app.bin` (with the ELF and the map); `aliapp_release.py` packs it into
 `base/dump_maciej.bin` and writes the five files of the table into `bin/` (`--out-dir` for elsewhere),
-the ZIP with `docs/README_UART.txt` as its instructions. Both steps are deterministic: with GCC 15.2.0
-(`mipsel-none-elf`) this source gives application SHA-256 `dd9567dd...`, flash `75e4f03d...`, every
-time. The v4 released before the split as
+the ZIP with `docs/README_UART.txt` as its instructions. Both steps are deterministic: the same source and
+compiler give the same bytes (the `.json` lists their SHA-256). The v4 released before the split as
 `elektroda_ali_m3801_maciej_v4.*` (application `20805cec...`) is the same program with the old banner
 (`ELEKTRODA ALI M3801 TEST FOR MACIEJ`) and the old tool names in three of its messages; AliSimulator
 keeps it for its tests.
