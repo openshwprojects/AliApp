@@ -218,13 +218,21 @@ def build(output, version="v1", cross_prefix=None, *, sources=("app.c",),
         if obj_path.exists() and stamp_path.exists() and stamp_path.read_text(encoding="utf-8").strip() == unit_key:
             return str(obj_path)
         print(f"  [cc] {rel}", flush=True)
-        subprocess.run([prefix + "gcc", *unit_flags, "-c", str(src_path), "-o", str(obj_path)], check=True)
+        stamp_path.unlink(missing_ok=True)
+        done = subprocess.run([prefix + "gcc", *unit_flags, "-c", str(src_path), "-o", str(obj_path)])
+        if done.returncode:
+            obj_path.unlink(missing_ok=True)
+            return None
         stamp_path.write_text(unit_key + "\n", encoding="utf-8")
         return str(obj_path)
 
+    # every file is compiled even when one fails, so that one run lists all of a new compiler's complaints
     workers = min(8, max(2, os.cpu_count() or 4))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         obj_files = list(pool.map(compile_unit, enumerate(all_sources)))
+    failed = [rel for rel, obj in zip(all_sources, obj_files) if obj is None]
+    if failed:
+        raise SystemExit(f"{len(failed)} file(s) did not compile: {', '.join(failed)}")
 
     command = [prefix + "gcc", *flags, *obj_files, *libraries,
                "-Wl,--build-id=none", "-Wl,-T," + str(linker_script),

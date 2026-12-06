@@ -5213,8 +5213,10 @@ static int nw_new(struct disk *k, struct volume *v, u32 dir, const char *name, i
                   const struct nrun *runs, u32 nruns, u64 size)
 {
     u8 *r = nw_rec, dup[0x38], si[0x48];
-    u32 rec, sec, klen, count = v->rec_size / SECTOR + 1, first = (0x30 + 2 * count + 7) & ~7u;
-    u16 seq, usn, dir_seq;
+    /* (rec / seq / usn are set by nw_rec_alloc whenever it succeeds; the zeros only quiet GCC 12's
+       -Wmaybe-uninitialized, which cannot follow that) */
+    u32 rec = 0, sec, klen, count = v->rec_size / SECTOR + 1, first = (0x30 + 2 * count + 7) & ~7u;
+    u16 seq = 0, usn = 0, dir_seq;
     u64 now = nw_now(), alloc = runs ? (u64)(nruns ? runs[nruns - 1].vcn + runs[nruns - 1].len : 0) << (9 + v->csh)
                                      : (len + 7) & ~7u;
     struct idx_op op = {0, nw_ent, 0, 0};

@@ -55,9 +55,10 @@ python tools/aliapp_release.py --version v4 --app build/v4/app.bin --readme bin/
 `build.py` writes `build/v4/app.bin` (with the ELF and the map); `aliapp_release.py` packs it into
 `base/dump_maciej.bin` and writes the five files of the table into `bin/` (`--out-dir` for elsewhere).
 With GCC 15.2.0 (`mipsel-none-elf`) the build reproduces `bin/`'s files byte for byte (application
-SHA-256 `6259c416...`, flash `6b02ea46...`). The v4 released before the split as
-`elektroda_ali_m3801_maciej_v4.*` (application `20805cec...`) is the same program with the old tool names
-in three of its messages; AliSimulator keeps it for its tests.
+SHA-256 `dd9567dd...`, flash `75e4f03d...`). The v4 released before the split as
+`elektroda_ali_m3801_maciej_v4.*` (application `20805cec...`) is the same program with the old banner
+(`ELEKTRODA ALI M3801 TEST FOR MACIEJ`) and the old tool names in three of its messages; AliSimulator
+keeps it for its tests.
 
 ## Online build
 

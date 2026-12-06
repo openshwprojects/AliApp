@@ -1,4 +1,4 @@
-ELEKTRODA ALI M3801 TEST FOR MACIEJ - v4 (demo)
+ELEKTRODA ALI M3801 TEST - v4 (demo)
 
 UART update for the bootloader of dump_maciej.bin.
 Requirements: Python 3.10+, pyserial, a 3.3 V UART (115200, 8E1).

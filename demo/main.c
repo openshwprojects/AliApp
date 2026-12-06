@@ -1,4 +1,4 @@
-/* ELEKTRODA ALI M3801 TEST FOR MACIEJ -- demo v4.
+/* ELEKTRODA ALI M3801 TEST -- demo v4.
 
    A freestanding RAM application started by the box's original bootloader
    (no vendor SDK, no RTOS, no interrupts).  It shows:

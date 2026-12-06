@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import aliapp_image                                  # noqa: E402
 
 BIN = ROOT / "bin"
-BANNER = "ELEKTRODA ALI M3801 TEST FOR MACIEJ"
+BANNER = "ELEKTRODA ALI M3801 TEST"
 ZIP_TIME = (2026, 11, 12, 12, 0, 0)
 
 # what each release answers on the UART (v4: whole command lines)

@@ -21,7 +21,7 @@ typedef signed int s32;
 #ifndef APP_VERSION
 #define APP_VERSION "v4"
 #endif
-#define APP_BANNER "ELEKTRODA ALI M3801 TEST FOR MACIEJ"
+#define APP_BANNER "ELEKTRODA ALI M3801 TEST"
 
 /* chip identification (sys_ic_get_chip_id: the halfword at 0xB8000002) */
 #define SYS_CHIP_ID      0xB8000000u

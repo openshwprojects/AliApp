@@ -2,7 +2,7 @@
 #ifndef APP_VERSION
 #define APP_VERSION "v1"
 #endif
-#define APP_BANNER "ELEKTRODA ALI M3801 TEST FOR MACIEJ"
+#define APP_BANNER "ELEKTRODA ALI M3801 TEST"
 
 typedef unsigned char u8;
 typedef unsigned int u32;
