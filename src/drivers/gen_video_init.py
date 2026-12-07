@@ -59,7 +59,7 @@ hardware needs.
 Needs an AliSimulator checkout with its C++ core built: ALISIM_DIR, else
 ../AliSimulator beside this repository.
 
-    python drivers/gen_video_init.py
+    python src/drivers/gen_video_init.py
 """
 import json
 import os
@@ -67,7 +67,7 @@ from pathlib import Path
 import struct
 import sys
 
-ROOT = Path(os.environ.get("ALISIM_DIR") or Path(__file__).resolve().parents[2] / "AliSimulator")
+ROOT = Path(os.environ.get("ALISIM_DIR") or Path(__file__).resolve().parents[3] / "AliSimulator")
 if not (ROOT / "src" / "simulator.py").is_file():
     raise SystemExit(f"AliSimulator not found at {ROOT}: set ALISIM_DIR")
 sys.path.insert(0, str(ROOT / "src"))

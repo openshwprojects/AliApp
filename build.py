@@ -7,9 +7,10 @@
 tools/aliapp_release.py then packages app.bin as the flash image, the USB
 upgrade file, the UART payload and the UART ZIP.
 
-The sources (README.md: Layout): core/ (start-up, link.ld, main loop and
-command line), drivers/, usb/, fs/, net/, browser/, media/, emulators/ (with
-emulators/common/: CPU and sound cores the players share); third_party/bearssl.
+The sources are in src/ (README.md: Layout): src/core/ (start-up, link.ld,
+main loop and command line), src/drivers/, src/usb/, src/fs/, src/net/,
+src/browser/, src/media/, src/emulators/ (with src/emulators/common/: CPU
+and sound cores the players share); BearSSL in third_party/bearssl.
 Every one of those folders is on the include path, so a file includes any
 header by its name alone."""
 import argparse
@@ -40,57 +41,60 @@ def find_prefix(explicit=None):
 
 
 DEFAULT_LOAD_ADDRESS = 0x80000200
-# the source folders, all of them on the include path (and net/, with web.html and tls_anchors.bin, on the
+# the source folders, all of them on the include path (and src/net/, with web.html and tls_anchors.bin, on the
 # assembler's for .incbin)
-SOURCE_DIRS = ("core", "drivers", "usb", "fs", "net", "browser", "media", "emulators", "emulators/common")
-# the v4 demo, in link order (the order decides the program's layout: keep it)
-DEMO_SOURCES = ("core/main.c", "core/time.c", "core/uart.c", "core/gfx.c",
-                "drivers/panel.c", "drivers/ir.c", "usb/usb.c", "usb/kbd.c", "core/dog.c", "fs/disk.c",
-                "usb/mouse.c", "core/console.c", "usb/serial.c", "net/eth.c",
-                "net/tcp.c", "net/net.c", "fs/explorer.c", "net/ftp.c", "net/smb.c", "emulators/nes.c", "emulators/gb.c",
-                "emulators/play.c",
-                "media/image.c", "media/view.c", "net/http.c", "net/web.S", "drivers/rf.c", "drivers/snd.c",
-                "emulators/common/z80.c", "emulators/sms.c", "emulators/zx.c", "emulators/a26.c", "emulators/c64.c", "emulators/amiga.c", "emulators/dos.c",
-                "media/av.c", "media/avc.c", "media/mp2.c", "emulators/md.c", "fs/zip.c", "net/tls.c",
-                "net/tls_anchors.S", "net/ssdp.c", "media/jpeghw.c", "emulators/pce.c", "emulators/col.c", "emulators/msx.c",
-                "emulators/ws.c", "emulators/snes.c", "emulators/neo.c", "emulators/gba.c", "emulators/a78.c", "emulators/lnx.c", "emulators/vec.c",
-                "emulators/o2.c", "emulators/intv.c", "emulators/ngp.c", "emulators/psx.c", "emulators/cps.c", "emulators/st.c", "emulators/s16.c",
-                "emulators/a8.c", "emulators/sv.c", "emulators/chip8.c", "emulators/channelf.c", "emulators/pokemini.c",
-                "emulators/cpc.c", "emulators/vic20.c", "emulators/apple2.c", "emulators/coco.c", "emulators/cvm5.c",
-                "emulators/z80con.c", "emulators/arcadia.c", "emulators/scv.c", "emulators/vb.c", "emulators/segacd.c",
-                "emulators/bbc.c", "emulators/ti99.c", "emulators/oric.c", "emulators/ted81.c", "emulators/jp8bit.c",
-                "emulators/s32x.c", "emulators/cd32.c", "emulators/arcade.c", "emulators/x68k.c", "emulators/threedo.c", "emulators/pc98.c",
-                "emulators/konami.c", "emulators/williams.c", "emulators/irem.c", "emulators/taito.c", "emulators/pico8.c",
-                "emulators/jaguar.c", "emulators/pcfx.c", "emulators/n64.c",
-                "browser/web_fetch.c", "browser/html_dom.c", "browser/css_layout.c", "browser/js_engine.c", "browser/browser.c",
-                "core/prof.c", "browser/web_font.c", "browser/svg_render.c")
+SOURCE_DIRS = ("src/core", "src/drivers", "src/usb", "src/fs", "src/net", "src/browser", "src/media",
+               "src/emulators", "src/emulators/common")
+# the v4 demo's sources under src/, in link order (the order decides the program's layout: keep it)
+DEMO_SOURCES = tuple("src/" + s for s in (
+    "core/main.c", "core/time.c", "core/uart.c", "core/gfx.c", "drivers/panel.c", "drivers/ir.c",
+    "usb/usb.c", "usb/kbd.c", "core/dog.c", "fs/disk.c", "usb/mouse.c", "core/console.c", "usb/serial.c",
+    "net/eth.c", "net/tcp.c", "net/net.c", "fs/explorer.c", "net/ftp.c", "net/smb.c", "emulators/nes.c",
+    "emulators/gb.c", "emulators/play.c", "media/image.c", "media/view.c", "net/http.c", "net/web.S",
+    "drivers/rf.c", "drivers/snd.c", "emulators/common/z80.c", "emulators/sms.c", "emulators/zx.c",
+    "emulators/a26.c", "emulators/c64.c", "emulators/amiga.c", "emulators/dos.c", "media/av.c",
+    "media/avc.c", "media/mp2.c", "emulators/md.c", "fs/zip.c", "net/tls.c", "net/tls_anchors.S",
+    "net/ssdp.c", "media/jpeghw.c", "emulators/pce.c", "emulators/col.c", "emulators/msx.c",
+    "emulators/ws.c", "emulators/snes.c", "emulators/neo.c", "emulators/gba.c", "emulators/a78.c",
+    "emulators/lnx.c", "emulators/vec.c", "emulators/o2.c", "emulators/intv.c", "emulators/ngp.c",
+    "emulators/psx.c", "emulators/cps.c", "emulators/st.c", "emulators/s16.c", "emulators/a8.c",
+    "emulators/sv.c", "emulators/chip8.c", "emulators/channelf.c", "emulators/pokemini.c",
+    "emulators/cpc.c", "emulators/vic20.c", "emulators/apple2.c", "emulators/coco.c", "emulators/cvm5.c",
+    "emulators/z80con.c", "emulators/arcadia.c", "emulators/scv.c", "emulators/vb.c", "emulators/segacd.c",
+    "emulators/bbc.c", "emulators/ti99.c", "emulators/oric.c", "emulators/ted81.c", "emulators/jp8bit.c",
+    "emulators/s32x.c", "emulators/cd32.c", "emulators/arcade.c", "emulators/x68k.c",
+    "emulators/threedo.c", "emulators/pc98.c", "emulators/konami.c", "emulators/williams.c",
+    "emulators/irem.c", "emulators/taito.c", "emulators/pico8.c", "emulators/jaguar.c", "emulators/pcfx.c",
+    "emulators/n64.c", "browser/web_fetch.c", "browser/html_dom.c", "browser/css_layout.c",
+    "browser/js_engine.c", "browser/browser.c", "core/prof.c", "browser/web_font.c",
+    "browser/svg_render.c"))
 BEARSSL = HERE / "third_party" / "bearssl"     # BearSSL 0.6's files a TLS client needs (its README.txt)
 # flags of single files after the common ones: the PlayStation player, whose rasterizer and GTE are the box's
 # busiest code, for the S3811's own CPU (a MIPS 24KEc: MIPS32 release 2's ext / ins / seb / seh, and the 24K's
 # pipeline for scheduling; its recompiler emits release-2 code already)
-FILE_FLAGS = {"emulators/psx.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/dos.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/x68k.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/threedo.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/pc98.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/konami.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/williams.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/irem.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/taito.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/jaguar.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/pcfx.c": ["-march=mips32r2", "-mtune=24kc"],
-              "emulators/n64.c": ["-march=mips32r2", "-mtune=24kc"],
-              "core/gfx.c": ["-march=mips32r2", "-mtune=24kc"],
-              "media/image.c": ["-march=mips32r2", "-mtune=24kc"],
-              "fs/zip.c": ["-march=mips32r2", "-mtune=24kc"],
-              "net/tls.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/web_fetch.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/html_dom.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/svg_render.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/css_layout.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/js_engine.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/web_font.c": ["-march=mips32r2", "-mtune=24kc"],
-              "browser/browser.c": ["-march=mips32r2", "-mtune=24kc"]}
+FILE_FLAGS = {"src/emulators/psx.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/dos.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/x68k.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/threedo.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/pc98.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/konami.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/williams.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/irem.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/taito.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/jaguar.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/pcfx.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/emulators/n64.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/core/gfx.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/media/image.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/fs/zip.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/net/tls.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/web_fetch.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/html_dom.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/svg_render.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/css_layout.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/js_engine.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/web_font.c": ["-march=mips32r2", "-mtune=24kc"],
+              "src/browser/browser.c": ["-march=mips32r2", "-mtune=24kc"]}
 
 
 def _tree_digest(paths):
@@ -137,10 +141,10 @@ def build_bearssl(prefix, arch_flags, output):
 
 
 def build(output, version="v1", cross_prefix=None, *, sources=("examples/app.c",),
-          load_address=DEFAULT_LOAD_ADDRESS, defines=None, start="core/start.S", disasm=True):
-    """Compile `start` (core/start.S) + `sources` (paths from this folder) into
+          load_address=DEFAULT_LOAD_ADDRESS, defines=None, start="src/core/start.S", disasm=True):
+    """Compile `start` (src/core/start.S) + `sources` (paths from this folder) into
     OUTPUT/app.bin, linked to run at `load_address` (the main code chunk's
-    load and entry address; core/link.ld's own is 0x80000200).  `defines`:
+    load and entry address; src/core/link.ld's own is 0x80000200).  `defines`:
     {name: value} for -D."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", version):
         raise ValueError("version must contain only letters, digits, dot, underscore or dash")
@@ -150,7 +154,7 @@ def build(output, version="v1", cross_prefix=None, *, sources=("examples/app.c",
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     elf, binary = output / "app.elf", output / "app.bin"
-    linker_script = HERE / "core" / "link.ld"
+    linker_script = HERE / "src" / "core" / "link.ld"
     if load_address != DEFAULT_LOAD_ADDRESS:
         # the same script with the RAM region (and so _start) moved
         text = linker_script.read_text(encoding="utf-8")
@@ -169,11 +173,11 @@ def build(output, version="v1", cross_prefix=None, *, sources=("examples/app.c",
              # compile step. The bootloader supplies no dynamic ELF loader.
              "-static", "-no-pie",
              "-Wall", "-Wextra", "-Werror", f'-DAPP_VERSION="{version}"',
-             # net/web.S's and net/tls_anchors.S's .incbin find their files in net/
-             "-Wa,-I" + str(HERE / "net"),
+             # src/net/web.S's and src/net/tls_anchors.S's .incbin find their files in src/net/
+             "-Wa,-I" + str(HERE / "src" / "net"),
              *("-I" + str(HERE / d) for d in SOURCE_DIRS)]
     libraries = []
-    if "net/tls.c" in sources:                  # (wget's https://: BearSSL, its headers for tls.c)
+    if "src/net/tls.c" in sources:              # (wget's https://: BearSSL, its headers for tls.c)
         libraries.append(str(build_bearssl(prefix, arch_flags, output)))
         flags += ["-I" + str(BEARSSL / "shim"), "-I" + str(BEARSSL / "inc")]
     for name, value in (defines or {}).items():

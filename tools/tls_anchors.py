@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The v4 demo's TLS trust anchors (wget https://) from a PEM bundle of root CAs -- curl's
 https://curl.se/ca/cacert.pem, Mozilla's roots: each root's subject name and public key, as BearSSL's
-br_x509_trust_anchor wants them, in one blob the demo builds in (net/tls_anchors.S .incbin's it), and a list
-of the roots for people (net/tls_anchors.txt).
+br_x509_trust_anchor wants them, in one blob the demo builds in (src/net/tls_anchors.S .incbin's it), and a list
+of the roots for people (src/net/tls_anchors.txt).
 
     python tools/tls_anchors.py cacert.pem
 
@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 ROOT = Path(__file__).resolve().parents[1]
-NET = ROOT / "net"
+NET = ROOT / "src" / "net"
 CURVES = {"secp256r1": 23, "secp384r1": 24, "secp521r1": 25}
 
 

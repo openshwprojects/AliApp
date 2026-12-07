@@ -4,7 +4,7 @@ drawn here as text so every glyph can be read and corrected.  Each glyph is
 seven rows of five columns; '#' is a set pixel.  The output stores each row
 in the low five bits of a byte (bit 4 = leftmost column).
 
-    python core/gen_font.py   # rewrites font5x7.h
+    python src/core/gen_font.py   # rewrites font5x7.h
 """
 from pathlib import Path
 

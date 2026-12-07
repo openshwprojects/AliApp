@@ -12,7 +12,7 @@ share get both names.
 Needs an AliSimulator checkout: ALISIM_DIR, else ../AliSimulator beside this
 repository.
 
-    python drivers/gen_ir_keys.py
+    python src/drivers/gen_ir_keys.py
 """
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ import sys
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ALISIM = Path(os.environ.get("ALISIM_DIR") or ROOT.parent / "AliSimulator")
 if not (ALISIM / "src" / "ali" / "ir_remote.py").is_file():
     raise SystemExit(f"AliSimulator not found at {ALISIM}: set ALISIM_DIR")

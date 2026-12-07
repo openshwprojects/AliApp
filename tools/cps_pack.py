@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pack a Capcom CPS-1 / CPS-1.5 / CPS-2 MAME .zip romset or raw ROM files into a
-single-file .cps cartridge image understood by emulators/cps.c.
+single-file .cps cartridge image understood by src/emulators/cps.c.
 
-Note: emulators/cps.c also loads MAME CPS-1 and CPS-2 .zip romsets directly in RAM
+Note: src/emulators/cps.c also loads MAME CPS-1 and CPS-2 .zip romsets directly in RAM
 without packing; this tool produces pre-interleaved single-file .cps images for
 faster loading or custom homebrew builds.
 """

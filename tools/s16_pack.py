@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pack a Sega System 16A / System 16B / OutRun MAME .zip romset or raw binary
-sections into a single-file .s16 cartridge image for emulators/s16.c.
+sections into a single-file .s16 cartridge image for src/emulators/s16.c.
 
-Note: emulators/s16.c also loads unencrypted MAME System 16A / 16B .zip romsets directly
+Note: src/emulators/s16.c also loads unencrypted MAME System 16A / 16B .zip romsets directly
 in RAM; this tool produces fast single-file .s16 cartridges and handles custom or
 homebrew 68000+Z80 System 16 builds.
 """

@@ -81,15 +81,15 @@ is on the include path, so a file includes any header by its name alone.
 
 | Folder | What is in it |
 | --- | --- |
-| `core/` | `start.S`, `link.ld`; `main.c` (the main loop and the command line), `hw.h` (the chip's registers and the parts' interfaces), time base, UART, picture (`gfx.c`), TV console, watchdog, profiler, the 5x7 font |
-| `drivers/` | the box's own devices: front panel, IR remote (+ the remote's key table), RF tuner / demodulator, sound output, the recorded display set-up tables (`video_init.h`) and their generators |
-| `usb/` | the USB host controller and hubs (`usb.c`), keyboard, mouse, USB serial ports |
-| `fs/` | USB disks and their file systems (`disk.c`: SCSI, FAT, NTFS), `.zip` reading, the file explorer |
-| `net/` | Ethernet (USB adapters, LTE RNDIS), TCP, netload / telnet, FTP / SMB / HTTP servers and the box's web page, SSDP, TLS |
-| `browser/` | the web browser: fetching (HTTP / HTTPS), HTML DOM, CSS layout, JavaScript, SVG, its fonts |
-| `media/` | pictures (JPEG, PNG, GIF, BMP; JPEG in hardware), the viewer, video (MPEG-2, H.264) and MPEG audio |
-| `emulators/` | `play.c` (what all players share: loading, input, frames) and one `.c` / `.h` per system |
-| `emulators/common/` | CPU and sound cores several systems use: Z80, 68000, 6809, V30, YM2151, OPL2, the CD-ROM interface |
+| `src/core/` | `start.S`, `link.ld`; `main.c` (the main loop and the command line), `hw.h` (the chip's registers and the parts' interfaces), time base, UART, picture (`gfx.c`), TV console, watchdog, profiler, the 5x7 font |
+| `src/drivers/` | the box's own devices: front panel, IR remote (+ the remote's key table), RF tuner / demodulator, sound output, the recorded display set-up tables (`video_init.h`) and their generators |
+| `src/usb/` | the USB host controller and hubs (`usb.c`), keyboard, mouse, USB serial ports |
+| `src/fs/` | USB disks and their file systems (`disk.c`: SCSI, FAT, NTFS), `.zip` reading, the file explorer |
+| `src/net/` | Ethernet (USB adapters, LTE RNDIS), TCP, netload / telnet, FTP / SMB / HTTP servers and the box's web page, SSDP, TLS |
+| `src/browser/` | the web browser: fetching (HTTP / HTTPS), HTML DOM, CSS layout, JavaScript, SVG, its fonts |
+| `src/media/` | pictures (JPEG, PNG, GIF, BMP; JPEG in hardware), the viewer, video (MPEG-2, H.264) and MPEG audio |
+| `src/emulators/` | `play.c` (what all players share: loading, input, frames) and one `.c` / `.h` per system |
+| `src/emulators/common/` | CPU and sound cores several systems use: Z80, 68000, 6809, V30, YM2151, OPL2, the CD-ROM interface |
 | `examples/` | `app.c`: the small v1-v3 application (`python build.py --version v3`) |
 | `third_party/bearssl/` | BearSSL 0.6 for TLS (MIT, its `LICENSE.txt`) |
 
@@ -101,6 +101,6 @@ is on the include path, so a file includes any header by its name alone.
   `cps_pack.py`, `s16_pack.py`
 - `hosttest/`: the players' PC test kit and box tools (git-ignored)
 
-`drivers/gen_video_init.py` and `drivers/gen_ir_keys.py` record from the original firmware in the emulator: they
+`src/drivers/gen_video_init.py` and `src/drivers/gen_ir_keys.py` record from the original firmware in the emulator: they
 need an AliSimulator checkout (`ALISIM_DIR`, else `../AliSimulator`). AliSimulator's
 `tests/run_dump_maciej_demo_v4.py` rebuilds the demo from this repository when `ALIAPP_DIR` points here.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate hinted 4-bit anti-aliased DejaVu Sans & DejaVu Sans Mono optical font strikes
-for AliBrowser (browser/web_font.c).
+for AliBrowser (src/browser/web_font.c).
 
 Strikes included (4-bit grayscale alpha, tight bounding-box packed):
   0: Sans 12px Regular
@@ -22,7 +22,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_C = ROOT / "browser" / "web_font.c"
+OUT_C = ROOT / "src" / "browser" / "web_font.c"
 
 
 def find_dejavu_dir() -> Path:
