@@ -3,7 +3,7 @@
 (the flash keeps the old demo: a reset, or a new image that hangs and lets the
 watchdog reset the box, brings that one back).
 
-The demo listens on TCP port 6464 (demo/net.c): this sends
+The demo listens on TCP port 6464 (net/net.c): this sends
 "M4LD", the image's length and its CRC-32 (zlib's), both 32-bit little-endian,
 then the image (app.bin, linked at 0x80000200), and prints the box's one-line
 answer ("OK ..." -- it then starts the image -- or "ERR ...").

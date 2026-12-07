@@ -59,7 +59,7 @@ hardware needs.
 Needs an AliSimulator checkout with its C++ core built: ALISIM_DIR, else
 ../AliSimulator beside this repository.
 
-    python demo/gen_video_init.py
+    python drivers/gen_video_init.py
 """
 import json
 import os

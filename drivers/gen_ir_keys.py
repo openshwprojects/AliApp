@@ -12,7 +12,7 @@ share get both names.
 Needs an AliSimulator checkout: ALISIM_DIR, else ../AliSimulator beside this
 repository.
 
-    python demo/gen_ir_keys.py
+    python drivers/gen_ir_keys.py
 """
 import os
 from pathlib import Path

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The v4 demo's TLS trust anchors (wget https://) from a PEM bundle of root CAs -- curl's
 https://curl.se/ca/cacert.pem, Mozilla's roots: each root's subject name and public key, as BearSSL's
-br_x509_trust_anchor wants them, in one blob the demo builds in (demo/tls_anchors.S .incbin's it), and a list
-of the roots for people (demo/tls_anchors.txt).
+br_x509_trust_anchor wants them, in one blob the demo builds in (net/tls_anchors.S .incbin's it), and a list
+of the roots for people (net/tls_anchors.txt).
 
     python tools/tls_anchors.py cacert.pem
 
@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 ROOT = Path(__file__).resolve().parents[1]
-DEMO = ROOT / "demo"
+NET = ROOT / "net"
 CURVES = {"secp256r1": 23, "secp384r1": 24, "secp521r1": 25}
 
 
@@ -62,8 +62,8 @@ def strip(n: int) -> bytes:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bundle", type=Path, help="a PEM bundle (curl's cacert.pem)")
-    parser.add_argument("--out", type=Path, default=DEMO / "tls_anchors.bin")
-    parser.add_argument("--list", type=Path, default=DEMO / "tls_anchors.txt")
+    parser.add_argument("--out", type=Path, default=NET / "tls_anchors.bin")
+    parser.add_argument("--list", type=Path, default=NET / "tls_anchors.txt")
     args = parser.parse_args()
     text = args.bundle.read_bytes()
     dated = next((line.decode("ascii", "replace").strip("# \r") for line in text.splitlines()

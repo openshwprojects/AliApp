@@ -12,8 +12,10 @@ keeps the released images in its `firmware/maciej_app/bin/` and the emulator tes
 
 ## Files to flash
 
-The online build makes them (see below): the Actions run's artifact, or a release for a pushed tag. A local
-build writes the same files into `bin/` (git-ignored).
+The online build publishes them with every push to `main`: the newest are always at
+https://github.com/openshwprojects/AliApp/releases/latest (one file directly, e.g.
+https://github.com/openshwprojects/AliApp/releases/latest/download/AliApp_M3801.abs). A local build writes
+the same files into `bin/` (git-ignored).
 
 Only for M3801 / S3811 boards with this 4 MiB flash layout (the Opticum HD N2's, `base/dump_maciej.bin`).
 Other ALi chips (M3501, M3602, ...) need images of their own.
@@ -68,14 +70,29 @@ keeps it for its tests.
 
 `.github/workflows/build.yml` builds and packages v4 on every push (Ubuntu 24.04, its
 `gcc-mipsel-linux-gnu`): the run's `AliApp_M3801-<commit>` artifact holds the five files plus `build.json`
-and `SHA256SUMS.txt`. A pushed tag `v*` also publishes them as a GitHub release. The compiler differs from
-the local one, so the online images' bytes differ from a local GCC 15 build's.
+and `SHA256SUMS.txt`. A push to `main` also publishes them as release `build-<run number>`, marked latest;
+a pushed tag `v*` as release `<tag>`. The compiler differs from the local one, so the online images' bytes
+differ from a local GCC 15 build's.
 
 ## Layout
 
-- `build.py`, `start.S`, `link.ld`: the build (MIPS32, o32, soft float, loaded and started at `0x80000200`)
-- `demo/`: the v4 demo; `app.c`: the small v1-v3 application
-- `bearssl/`: BearSSL 0.6 for `wget https://` and the browser (MIT, `bearssl/LICENSE.txt`)
+`build.py` builds it all (MIPS32, o32, soft float, loaded and started at `0x80000200`). Every source folder
+is on the include path, so a file includes any header by its name alone.
+
+| Folder | What is in it |
+| --- | --- |
+| `core/` | `start.S`, `link.ld`; `main.c` (the main loop and the command line), `hw.h` (the chip's registers and the parts' interfaces), time base, UART, picture (`gfx.c`), TV console, watchdog, profiler, the 5x7 font |
+| `drivers/` | the box's own devices: front panel, IR remote (+ the remote's key table), RF tuner / demodulator, sound output, the recorded display set-up tables (`video_init.h`) and their generators |
+| `usb/` | the USB host controller and hubs (`usb.c`), keyboard, mouse, USB serial ports |
+| `fs/` | USB disks and their file systems (`disk.c`: SCSI, FAT, NTFS), `.zip` reading, the file explorer |
+| `net/` | Ethernet (USB adapters, LTE RNDIS), TCP, netload / telnet, FTP / SMB / HTTP servers and the box's web page, SSDP, TLS |
+| `browser/` | the web browser: fetching (HTTP / HTTPS), HTML DOM, CSS layout, JavaScript, SVG, its fonts |
+| `media/` | pictures (JPEG, PNG, GIF, BMP; JPEG in hardware), the viewer, video (MPEG-2, H.264) and MPEG audio |
+| `emulators/` | `play.c` (what all players share: loading, input, frames) and one `.c` / `.h` per system |
+| `emulators/common/` | CPU and sound cores several systems use: Z80, 68000, 6809, V30, YM2151, OPL2, the CD-ROM interface |
+| `examples/` | `app.c`: the small v1-v3 application (`python build.py --version v3`) |
+| `third_party/bearssl/` | BearSSL 0.6 for TLS (MIT, its `LICENSE.txt`) |
+
 - `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image the demo is packed into
 - `docs/`: `demo.md` (the description), `README_UART.txt` (the UART kit's instructions)
 - `bin/`: a local release's files (git-ignored)
@@ -84,6 +101,6 @@ the local one, so the online images' bytes differ from a local GCC 15 build's.
   `cps_pack.py`, `s16_pack.py`
 - `hosttest/`: the players' PC test kit and box tools (git-ignored)
 
-`demo/gen_video_init.py` and `demo/gen_ir_keys.py` record from the original firmware in the emulator: they
+`drivers/gen_video_init.py` and `drivers/gen_ir_keys.py` record from the original firmware in the emulator: they
 need an AliSimulator checkout (`ALISIM_DIR`, else `../AliSimulator`). AliSimulator's
 `tests/run_dump_maciej_demo_v4.py` rebuilds the demo from this repository when `ALIAPP_DIR` points here.

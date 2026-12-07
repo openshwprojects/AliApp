@@ -2,9 +2,11 @@
 
 (Moved here from AliSimulator's `docs/maciej_bootloader.md` on 2026-12-06, when the demo became its
 own repository. Paths under `tests/`, `src/` and `dumps/` name files of AliSimulator: its emulator
-runs the demo's tests and records the original firmware's set-up for `demo/gen_video_init.py`.)
+runs the demo's tests and records the original firmware's set-up for `drivers/gen_video_init.py`.)
 
-`demo/` is a larger freestanding application (about 180 KB,
+The v4 demo (its sources in `core/`, `drivers/`, `usb/`, `fs/`, `net/`,
+`browser/`, `media/` and `emulators/`: README.md's Layout) began as a
+larger freestanding application (about 180 KB,
 most of it the four recorded display set-ups; no SDK, no RTOS, interrupts
 masked, everything polled) for the same bootloader. It prints the same banner and `Version: v4`, then:
 

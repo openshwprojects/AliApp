@@ -6,7 +6,9 @@ name: Build
 #   AliApp_M3801.maincode.bin  main code chunk for the UART bootloader (tools/aliapp_uart.py)
 #   AliApp_M3801.json          manifest: sizes, addresses, SHA-256
 #   AliApp_M3801_uart.zip      portable UART kit (updater, payload, README_UART.txt)
-# They are the run's "AliApp_M3801-..." artifact; a pushed tag (v*) also publishes them as a release.
+# They are the run's "AliApp_M3801-..." artifact. A push to main also publishes them as release
+# build-<run number> (marked latest: .../releases/latest/download/AliApp_M3801.abs is always the newest);
+# a pushed tag v* as release <tag>.
 on:
   push:
   pull_request:
@@ -22,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write          # (only the release step of a tag run writes)
+      contents: write          # (only the release step writes: pushes to main and v* tags)
     env:
       MIPS_CROSS_COMPILE: mipsel-linux-gnu-
     steps:
@@ -79,15 +81,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-      - name: Publish a release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish a release (pushes to main, v* tags)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
-          ALi M3801 (S3811) demo v4, built from this tag.
-
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"; title="AliApp $tag"; where=(--verify-tag)
+          else
+            tag="build-$GITHUB_RUN_NUMBER"; title="AliApp build $GITHUB_RUN_NUMBER (${GITHUB_SHA::8})"
+            where=(--target "$GITHUB_SHA")
+          fi
+          printf 'ALi M3801 (S3811) demo v4, built from commit %s.\n\n' "$GITHUB_SHA" > "$RUNNER_TEMP/notes.md"
+          cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
           - `AliApp_M3801.abs`: USB upgrade. Copy it to a FAT32 USB stick and run the
             firmware upgrade from the box's ORIGINAL menu (a whole flash image renamed to .abs; reported to
             work by maciej_333, elektroda.pl topic4188056). It rewrites the whole flash, the bootloader too.
@@ -98,5 +106,9 @@ jobs:
           Built with Ubuntu's mipsel-linux-gnu GCC (build.json), so its bytes differ from a build with
           another compiler; SHA256SUMS.txt lists these files' checksums.
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/* --title "AliApp $GITHUB_REF_NAME" \
-              --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber          # (a re-run of the same run number)
+          else
+            gh release create "$tag" dist/* --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
+                --latest "${where[@]}"
+          fi
