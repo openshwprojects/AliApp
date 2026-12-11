@@ -72,6 +72,14 @@ static inline int chip_rev(void)
 #define HEAD_SIZE        0x280u
 #define HEAD_MATRIX      0x240u
 
+/* The SD output (the SCART's CVBS / RGB): VCAP (the SDK's VCAP_M36F) captures
+   the 720p picture into RAM scaled to 720 x 576, the SD display at 0xB8007800
+   shows its frames (VCAP hands them over by itself: +0x00 bit 8).  'video init'
+   replays both blocks' set-up and then starts the capture (main.c vcap_start). */
+#define VCAP_BASE        0xB8007000u
+#define VCAP_HOLD        0x40000000u      /* +0x00 bit 30: set while the frame's addresses change */
+#define VCAP_ON          0x00000001u      /* +0x04 bit 0: capture */
+
 /* ALi USB 2.0 host controller (hc_s3602) on the S3811 */
 #define USB_BASE         0xB8032000u
 
@@ -79,8 +87,12 @@ static inline int chip_rev(void)
    through KSEG1, uncached, so the display engine reads what was written) */
 #define FB_PHYS          0x02000000u      /* 1280 x 720 ARGB1555 = 1.8 MB: clear of the video
                                               buffers the original firmwares point the display
-                                              engine and VCAP at (0x0116xxxx, 0x0146xxxx), which
-                                              'video init' sets up again */
+                                              engine, VCAP and the DMA engine at (0x0116xxxx,
+                                              0x0146xxxx), which 'video init' sets up again */
+#define VCAP_FB_PHYS     0x01800000u      /* VCAP's frame for the SCART: 720 x 576 YCbCr, 0xCF000 bytes
+                                              as each of the originals' four (theirs lie in MEDIA_PHYS);
+                                              in the 16 MB below FB_PHYS the demo keeps free */
+#define VCAP_FB_SIZE     0x000CF000u
 #define HEAD_PHYS        0x00F00000u      /* the GMA region head (HEAD_SIZE bytes, 32-byte aligned) */
 #define CON_FB_PHYS      0x02200000u      /* the console's 1280 x 720 picture (console.c), shown instead of
                                               the test screen's through a head of its own */

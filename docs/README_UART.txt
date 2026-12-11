@@ -674,8 +674,9 @@ A command may also start with '/' (e.g. /restart, /lsusb).
                        clears the history)
   video init [opticum|comsat] [rev0|rev1]
                        replays the register writes with which the board's
-                       original firmware turns on the 720p picture and the
-                       HDMI transmitter (the demo does the same at start);
+                       original firmware turns on the 720p picture, the
+                       HDMI transmitter and the SCART's SD picture (the demo
+                       does the same at start);
                        without a name - this board's table, without
                        rev0/rev1 - the table of the chip's revision (byte
                        0xB8000000)
@@ -986,6 +987,15 @@ driver starts the transmitter only when it detects a TV, so the tables were
 recorded in the emulator with a "connected" TV: they include the HDMI
 transmitter's start (out of reset, mute off) and end 1.5 s later. Tested on a
 Comsat TE 1050 HD (S3811 revision 1): picture over HDMI, colours right.
+SCART: the chip's VCAP block captures the HDMI picture, scaled to 720x576,
+and the SD display sends it to the SCART's CVBS/RGB. The original application
+switches the capture on from a display interrupt the demo does not use, so
+the earlier tables left the SCART dark. The demo now replays the SD set-up
+too, puts VCAP's filter table in place and starts the capture itself. Checked
+in the emulator against the original's registers; not yet tested on a box.
+A plain grey picture on the SCART means the SD output runs but the capture
+does not (the demo fills VCAP's frame with grey first); no signal at all
+means the SD output itself does not run.
 Should the demo hang, the watchdog restarts the tuner by itself after 8 s
 through the original bootloader (the update script catches it without a power
 cycle). Should even that not help: switch the power off and on again.

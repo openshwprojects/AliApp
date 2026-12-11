@@ -1042,10 +1042,36 @@ masked, everything polled) for the same bootloader. It prints the same banner an
   originals too start their USB only after their display), and `video
   init` sets a connected USB device up again afterwards. This replays the register stores with which a board's own
   original application brings up its 720p picture -- display engine, TV
-  encoder (0xB8008000), VCAP, the HDMI transmitter (0xB802A000) and its
+  encoder (0xB8008000), VCAP and the SD display (0xB8007000 / 0xB8007800),
+  the DMA engine (0xB800F000), the HDMI transmitter (0xB802A000) and its
   PHY setting 0xB8000400, clock and reset bits, with the pauses of 2 ms or
-  more between them (about 1.8 s in all) -- then drives GPIO 17 low (both
-  originals do) and puts the demo's layer back. There are four tables,
+  more between them (about 2 s in all) -- then drives GPIO 17 low (both
+  originals do), starts VCAP's capture and puts the demo's layer back.
+  The SCART's picture (CVBS / RGB from the TV encoder's SD side) is the
+  720p picture as VCAP (the SDK's VCAP_M36F) captures it into RAM, scaled
+  to 720 x 576 (+0x30.. +0x3C: 1280 x 720 in, 720 x 288 a field out, with
+  a 0x600-byte filter table it reads from the RAM +0x10 points at), shown by
+  the SD display at 0xB8007800 (+0x00 = 3 on; a real chip resets its +0x40 /
+  +0x44 to 719 / 575), which takes VCAP's frames by itself (VCAP +0x00 bit
+  8, display engine 0xB80061EC bit 16). The originals' drivers set all that
+  up, but switch the capture on (+0x04 bit 0, the frame's address in +0x20 /
+  +0x24 while +0x00 bit 30 holds them) only from their display interrupt --
+  the line-meet handler, which hands VCAP the next of four 720 x 576 frames
+  every other field (AliSimulator models that interrupt on request,
+  `chips/m3801.display_interrupt`; its test `run_dump_sd_output.py` shows
+  dump.bin's capture running with it). The tables before 2026-12-11 had none
+  of the 0xB8007000 stores, so the SD display stayed off and the SCART dark
+  while HDMI worked. Now they record them (the drivers make those stores
+  without the interrupt, and the rest of each table stays as before); the
+  demo copies the filter table to its address
+  (0x01460000 Comsat, 0x01162000 Opticum: `video_vcap_filter`, the same for
+  all four tables) before the replay and afterwards starts the capture once,
+  into one frame of its own (`VCAP_FB_PHYS` 0x01800000; the originals' four
+  lie in `MEDIA_PHYS`), so a moving picture may tear on the SCART. That
+  frame is filled with 0x80 bytes first: a grey SCART means the SD display
+  runs but the capture does not, no signal that the SD side itself is off.
+  Checked in the emulator against the originals' registers and filter
+  table; not yet seen on a TV. There are four tables,
   recorded in the emulator by `gen_video_init.py`: per board, `opticum`
   from dump_maciej.bin and `comsat` from dump.bin (without a name the
   board's own: the TM1650's answer tells them apart), and per chip
@@ -1053,8 +1079,10 @@ masked, everything polled) for the same bootloader. It prints the same banner an
   the moment the output is switched on differ (without `rev0` / `rev1` the
   chip's own). The boards' tables differ in the TV encoder's output set-up
   (0xB800808C; on revision 1 also 0xB800809B) and in the addresses of the
-  display buffers (0xB80061E4, 0xB8006234, VCAP's 0xB800F010 / 0xB800F01C),
-  which the demo keeps its own picture clear of (it is at 0x02000000). Each recording
+  display buffers (0xB80061E4, 0xB8006234, VCAP's filter table 0xB8007010,
+  the DMA engine's 0xB800F010 / 0xB800F01C -- earlier notes called that block
+  VCAP), which the demo keeps its own picture clear of (it is at 0x02000000;
+  0x01000000 - 0x01FFFFFF is left to them and VCAP's frame). Each recording
   starts from the register values a real S3811 has after a reset
   (`s3811_rev1_reset_values.json`, read on the box below): the emulator's
   device registers start at 0 and the drivers change single bits of them.

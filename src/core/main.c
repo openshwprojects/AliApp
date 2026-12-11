@@ -1609,14 +1609,19 @@ static void restart(const char *why)
 /* The bootloader leaves the display engine off, so on the box the TV shows
    nothing until something programs it.  This replays the stores an original
    application makes to bring up its 720p picture (video_init.h, recorded in
-   the emulator with a TV on the HDMI port: display engine, TV encoder, VCAP,
-   clock and reset bits, and the HDMI transmitter up to its start -- out of
-   soft reset, unmuted), then puts the demo's own OSD layer back.  There is
+   the emulator with a TV on the HDMI port: display engine, TV encoder, VCAP
+   and the SD display, the DMA engine, clock and reset bits, and the HDMI
+   transmitter up to its start -- out of soft reset, unmuted), then puts the
+   demo's own OSD layer back.  There is
    a table per board, each from the board's own firmware; the board is told
    by the front panel (a TM1650 answers on the Opticum, not on the Comsat).
    The firmwares branch on the chip's revision (the TV encoder, when the
    output is switched on), so each board has a table per revision and the
    chip's own is used (chip_rev; a real box reads 1, the emulator 0).
+   The SCART's picture comes from VCAP and the SD display (hw.h VCAP_BASE):
+   the tables hold their set-up, VCAP reads a filter table from RAM (copied
+   to its address first), and the originals switch its capture on from their
+   display interrupt, which the demo does not run -- vcap_start does it once.
    The drivers' status polls are not replayed, only their pauses, so this is
    a guess at what the hardware needs; the emulator shows the picture with
    or without it. */
@@ -1624,16 +1629,39 @@ struct video_board {
     const char *key, *name, *image;
     const struct video_write *table[2];     /* chip revision 0, 1 */
     u32 count[2];
+    u32 vcap_filter[2];                     /* where the table points VCAP at its filters (physical) */
 };
 
 static const struct video_board video_boards[] = {
     {"opticum", "Opticum HD N2", "dump_maciej.bin", {video_init_opticum_rev0, video_init_opticum_rev1},
-     {VIDEO_INIT_OPTICUM_REV0_COUNT, VIDEO_INIT_OPTICUM_REV1_COUNT}},
+     {VIDEO_INIT_OPTICUM_REV0_COUNT, VIDEO_INIT_OPTICUM_REV1_COUNT},
+     {VIDEO_INIT_OPTICUM_REV0_VCAP_FILTER, VIDEO_INIT_OPTICUM_REV1_VCAP_FILTER}},
     {"comsat", "Comsat TE 1050 HD", "dump.bin", {video_init_comsat_rev0, video_init_comsat_rev1},
-     {VIDEO_INIT_COMSAT_REV0_COUNT, VIDEO_INIT_COMSAT_REV1_COUNT}},
+     {VIDEO_INIT_COMSAT_REV0_COUNT, VIDEO_INIT_COMSAT_REV1_COUNT},
+     {VIDEO_INIT_COMSAT_REV0_VCAP_FILTER, VIDEO_INIT_COMSAT_REV1_VCAP_FILTER}},
 };
 
 #define HDMI_CTRL 0xB802A007u              /* bit 0: the transmitter's soft reset */
+
+/* Switch VCAP's capture on, into the demo's frame, as the originals' capture
+   start does (dump.bin 0x802D46E8, from their display interrupt): the frame's
+   address for both fields while +0x00 bit 30 holds them, the capture bit,
+   then the hold released.  The originals hand VCAP the next of four frames
+   every other field; with one frame a moving picture may tear on the SCART,
+   a still one does not.  The frame is first filled with 0x80 bytes -- grey,
+   whatever the layout of its luma and chroma -- so that a SCART showing grey
+   means the SD display runs but the capture does not. */
+static void vcap_start(void)
+{
+    volatile u32 *frame = (volatile u32 *)KSEG1(VCAP_FB_PHYS);
+    for (u32 i = 0; i < VCAP_FB_SIZE / 4; i++)
+        frame[i] = 0x80808080u;
+    REG32(VCAP_BASE + 0x00) |= VCAP_HOLD;
+    REG32(VCAP_BASE + 0x20) = VCAP_FB_PHYS;
+    REG32(VCAP_BASE + 0x24) = VCAP_FB_PHYS;
+    REG32(VCAP_BASE + 0x04) |= VCAP_ON;
+    REG32(VCAP_BASE + 0x00) &= ~VCAP_HOLD;
+}
 
 /* replay a board's display set-up (video_init.h) and switch the picture on */
 static void video_setup(const struct video_board *board, int rev)
@@ -1648,6 +1676,10 @@ static void video_setup(const struct video_board *board, int rev)
     uprintf("replaying %u register stores of the %s's display set-up (%s, chip revision %d, with %u ms of\n"
             "its pauses)...\n", stores, board->name, board->image, rev, waited);
     uart_flush();
+    /* VCAP's filters, where the set-up points it (uncached: VCAP reads RAM) */
+    volatile short *filter = (volatile short *)KSEG1(board->vcap_filter[rev]);
+    for (u32 i = 0; i < VIDEO_VCAP_FILTER_SIZE / 2; i++)
+        filter[i] = video_vcap_filter[i];
     for (u32 i = 0; i < count; i++) {
         const struct video_write *w = &table[i];
         u32 a = 0xB8000000u | w->offset;
@@ -1663,11 +1695,15 @@ static void video_setup(const struct video_board *board, int rev)
     /* GPIO 17 low: both originals drive it low (the bootloaders leave it
        high) as their picture goes on -- the GPIO stores are not in the table */
     REG32(GPIO0_DO) = REG32(GPIO0_DO) & ~(1u << 17);
+    vcap_start();
     gfx_enable(1);                           /* (also the layer register 0xB8006308) */
     draw_screen();
     u8 hdmi = REG8(HDMI_CTRL);
-    uprintf("done: output timing 0x%08x (750 lines: 720p), HDMI transmitter %s (0x%08x = %02x), OSD layer 0 on\n",
-            REG32(DE_BASE + 0x0C), (hdmi & 1) ? "still in reset" : "running", HDMI_CTRL, hdmi);
+    uprintf("done: output timing 0x%08x (750 lines: 720p), HDMI transmitter %s (0x%08x = %02x), OSD layer 0 on;\n"
+            "SD output (SCART): display 0x%08x = %x, VCAP %s %08x -> %08x into 0x%08x\n",
+            REG32(DE_BASE + 0x0C), (hdmi & 1) ? "still in reset" : "running", HDMI_CTRL, hdmi,
+            VCAP_BASE + 0x800, REG32(VCAP_BASE + 0x800), (REG32(VCAP_BASE + 0x04) & VCAP_ON) ? "capturing" : "OFF",
+            REG32(VCAP_BASE + 0x30), REG32(VCAP_BASE + 0x38), REG32(VCAP_BASE + 0x20));
 }
 
 static void cmd_video(int argc, char **argv)

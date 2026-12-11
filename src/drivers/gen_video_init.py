@@ -31,9 +31,31 @@ revision-0 tables, for want of such a chip).
 
 The bootloader never touches the display: on the box the TV stays dark until
 the application programs the display engine (0xB8006000), the TV encoder
-(0xB8008000), the VCAP block (0xB800F000), the HDMI transmitter (0xB802A000),
-its PHY setting at 0xB8000400 (0x300, written as the HDMI driver starts; it
-reads 0 on a box until then) and a few clock / reset registers.  The HDMI
+(0xB8008000), VCAP and the SD display (0xB8007000 / 0xB8007800, below), the
+DMA engine (0xB800F000, the SDK's dma_s3601), the HDMI transmitter
+(0xB802A000), its PHY setting at 0xB8000400 (0x300, written as the HDMI driver
+starts; it reads 0 on a box until then) and a few clock / reset registers.
+
+The SCART's picture (CVBS / RGB from the TV encoder's SD side) is not a second
+display engine: VCAP (0xB8007000, the SDK's VCAP_M36F) captures the 720p
+picture into RAM scaled to 720 x 576 and the SD display (0xB8007800; a real
+chip resets its +0x40 / +0x44 to 719 / 575) shows the frames VCAP hands it.
+The drivers set both up, VCAP with a 0x600-byte filter table it reads from
+RAM (the address in +0x10), and switch the SD display on -- but VCAP's capture
+only from the display engine's interrupt (the line-meet handler, every other
+field: AliSimulator's chips/m3801.display_interrupt and its test
+run_dump_sd_output.py), which the demo does not run.  The recording is made
+without that interrupt, as before: the drivers' SD set-up is the same with it
+(the same 76 stores, checked), and the rest of each table stays as it was --
+with it the interrupt load moved the HDMI side's stores and pauses and the
+drivers' read-modify-write of 0xB8006004 picked up the model's status bits.
+The table holds the drivers' whole SD set-up; the demo copies the filter
+table to its address (VIDEO_INIT_*_VCAP_FILTER, the same 0x600 bytes for all
+four tables, read here from the emulator's RAM at the end of the recording)
+before the replay and starts the capture itself afterwards, into a frame of
+its own (hw.h VCAP_FB_PHYS: the originals' four frames lie in the demo's
+MEDIA_PHYS).  The tables before 2026-12-11 had none of the 0xB8007000 stores:
+the SD display stayed off and the SCART dark.  The HDMI
 driver (the SDK's libHDMI: hdmi_ctrl_task) leaves the transmitter in soft
 reset (bit 0 of +0x07) until it sees a TV: hot plug and receiver sense, bits
 0 and 1 of +0x08.  The recording therefore makes those two bits read as set
@@ -80,8 +102,11 @@ BOARDS = [
     ("comsat", "dump.bin", "Comsat TE 1050 HD"),
 ]
 REVISIONS = (0, 1)
-RANGES = [(0x0000, 0x00FF), (0x0400, 0x0403), (0x6000, 0x6FFF), (0x8000, 0x80FF), (0xF000, 0xF0FF),
-          (0x2A000, 0x2A0FF)]
+RANGES = [(0x0000, 0x00FF), (0x0400, 0x0403), (0x6000, 0x6FFF), (0x7000, 0x7FFF), (0x8000, 0x80FF),
+          (0xF000, 0xF0FF), (0x2A000, 0x2A0FF)]
+VCAP_FILTER = 0x7010                           # VCAP: the address of its filter table in RAM
+VCAP_FILTER_SIZE = 0x600                       # 0x400 bytes of 8-tap rows, 0x200 of 4-tap ones (16-bit)
+SD_DISPLAY, SD_DISPLAY_ON = 0x7800, 3
 SKIP = set(range(0x6300, 0x6400)) | {0x0098, 0x0099, 0x009A, 0x009B} | set(range(0x0028, 0x0040)) | \
     set(range(0x0050, 0x005C))
 HDMI_CTRL, HDMI_MUTE, HDMI_STATUS = 0x2A007, 0x2A009, 0x2A008
@@ -96,7 +121,8 @@ RESET_VALUES = {int(a, 16): int(v, 16) for a, v in json.loads(
 def record(image_name, revision):
     """[(vtime, offset, size, value)] of the application's display set-up, up to
     AFTER_START s after the HDMI transmitter's start, on a chip of `revision`;
-    and the values it wrote to the GMA layer's enable register."""
+    the values it wrote to the GMA layer's enable register; and (address,
+    bytes) of VCAP's filter table as the application left it in RAM."""
     image = ROOT / "dumps" / image_name
     sim = AliMipsSimulator(rom_size=flash_size_for(str(image)), log_handler=lambda m: None, engine="cpp")
     sim.setSPIDump(False)
@@ -148,7 +174,21 @@ def record(image_name, revision):
     if state["unmutes"] < 3:
         raise SystemExit(f"{image_name} rev {revision}: the HDMI transmitter did not start "
                          f"(unmute pulses: {state['unmutes']})")
-    return writes, gma
+    sd_on = [value for _t, off, size, value in writes if off == SD_DISPLAY and size == 4]
+    if not sd_on or sd_on[-1] != SD_DISPLAY_ON:
+        raise SystemExit(f"{image_name} rev {revision}: the SD display (0xB8007800) was not switched on "
+                         f"({[hex(v) for v in sd_on]})")
+    filters = [value for _t, off, size, value in writes if off == VCAP_FILTER and size == 4]
+    if not filters:
+        raise SystemExit(f"{image_name} rev {revision}: no VCAP filter table address (0xB8007010) stored")
+    address = filters[-1]
+    table = bytes(sim.peek(0xA0000000 | address, VCAP_FILTER_SIZE))
+    taps = struct.unpack(f"<{VCAP_FILTER_SIZE // 2}h", table)
+    sums = {sum(taps[i:i + 8]) for i in range(0, 0x200, 8)} | {sum(taps[i:i + 4]) for i in range(0x200, 0x300, 4)}
+    if sums != {256}:
+        raise SystemExit(f"{image_name} rev {revision}: VCAP's filter table at 0x{address:08x} is not one "
+                         f"(row sums {sorted(sums)[:8]})")
+    return writes, gma, (address, table)
 
 
 def with_waits(writes):
@@ -165,14 +205,28 @@ def with_waits(writes):
 
 
 def generate(tables):
+    filters = {table for *_rest, (_address, table) in tables}
+    if len(filters) != 1:
+        raise SystemExit("the originals' VCAP filter tables differ: video_init.h holds one for all tables")
+    taps = struct.unpack(f"<{VCAP_FILTER_SIZE // 2}h", filters.pop())
     lines = ["/* Generated by gen_video_init.py: the original applications' display",
              "   set-up, recorded in the emulator with a TV on the HDMI port, one table",
              "   per board and chip revision (offsets in the 0xB8000000 window, store",
-             "   width, value; width 0 = wait `value` milliseconds).  Edit",
-             "   gen_video_init.py, not this file. */",
+             "   width, value; width 0 = wait `value` milliseconds).  VCAP's capture is",
+             "   not in them (the originals switch it on from their display interrupt):",
+             "   the demo starts it after the replay.  Edit gen_video_init.py, not this",
+             "   file. */",
              "#ifndef VIDEO_INIT_H", "#define VIDEO_INIT_H", "",
-             "struct video_write { unsigned int offset : 24, size : 8; unsigned int value; };", ""]
-    for key, rev, image, label, entries, gma in tables:
+             "struct video_write { unsigned int offset : 24, size : 8; unsigned int value; };", "",
+             "/* VCAP's filter table as the originals leave it in RAM at the address their",
+             "   set-up stores to 0xB8007010 (VIDEO_INIT_*_VCAP_FILTER): 16-bit signed taps,",
+             "   the same in all four recordings.  The demo copies it there before a replay. */",
+             f"#define VIDEO_VCAP_FILTER_SIZE 0x{VCAP_FILTER_SIZE:x}",
+             f"static const short video_vcap_filter[VIDEO_VCAP_FILTER_SIZE / 2] = {{"]
+    for i in range(0, len(taps), 12):
+        lines.append("    " + ", ".join(str(v) for v in taps[i:i + 12]) + ",")
+    lines += ["};", ""]
+    for key, rev, image, label, entries, gma, (address, _table) in tables:
         name = f"{key}_rev{rev}"
         stores = sum(1 for e in entries if e[1])
         waits = [e[2] for e in entries if not e[1]]
@@ -180,6 +234,7 @@ def generate(tables):
                   f"({sum(waits)} ms); its GMA layer 0 enable values: "
                   f"{', '.join(f'0x{v:08x}' for v in sorted(set(gma)))} */",
                   f"#define VIDEO_INIT_{name.upper()}_COUNT {len(entries)}",
+                  f"#define VIDEO_INIT_{name.upper()}_VCAP_FILTER 0x{address:08x}u",
                   f"static const struct video_write video_init_{name}[VIDEO_INIT_{name.upper()}_COUNT] = {{"]
         for off, size, value in entries:
             lines.append(f"    {{0x{off:05x}, {size}, 0x{value:08x}}},")
@@ -188,16 +243,22 @@ def generate(tables):
     return "\n".join(lines)
 
 
+def record_table(job):
+    """One recording (a worker process's job): the table's entries and what else generate() needs."""
+    key, image, label, rev = job
+    writes, gma, vcap_filter = record(image, rev)
+    entries = with_waits(writes)
+    print(f"{key} rev {rev}: {image}: {sum(1 for e in entries if e[1])} stores, "
+          f"{sum(e[2] for e in entries if not e[1])} ms of waits; GMA enable values "
+          f"{[hex(v) for v in sorted(set(gma))]}; VCAP filter table at 0x{vcap_filter[0]:08x}", flush=True)
+    return key, rev, image, label, entries, gma, vcap_filter
+
+
 def main():
-    tables = []
-    for key, image, label in BOARDS:
-        for rev in REVISIONS:
-            writes, gma = record(image, rev)
-            entries = with_waits(writes)
-            tables.append((key, rev, image, label, entries, gma))
-            print(f"{key} rev {rev}: {image}: {sum(1 for e in entries if e[1])} stores, "
-                  f"{sum(e[2] for e in entries if not e[1])} ms of waits; GMA enable values "
-                  f"{[hex(v) for v in sorted(set(gma))]}")
+    import concurrent.futures
+    jobs = [(key, image, label, rev) for key, image, label in BOARDS for rev in REVISIONS]
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(jobs)) as pool:   # (a few minutes each)
+        tables = list(pool.map(record_table, jobs))
     out = Path(__file__).with_name("video_init.h")
     out.write_text(generate(tables), encoding="utf-8", newline="\n")
     print(f"wrote {out}")
