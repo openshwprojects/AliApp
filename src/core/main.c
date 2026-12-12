@@ -7,7 +7,8 @@
      - a picture on the TV: a 1280 x 720 ARGB1555 OSD layer the CPU draws;
      - the front panel: text on the four 7-segment digits, key presses --
        or, on a board without the TM1650 (the Comsat TE 1050 HD), its two
-       buttons on GPIO 31 / 9;
+       buttons on GPIO 31 / 9; on the Cabletech URZ0083Q its TM1628's digits
+       and UP / DOWN / POWER keys (POWER: standby, the picture off);
      - the remote control: every received NEC frame, its code and button;
      - the USB host controller: the device on its port, enumerated; a USB
        keyboard types into the command line like the UART (kbd.c).
@@ -296,7 +297,43 @@ static const char *panel_key_name(int key)
 
 static const char *button_name(int bit)
 {
+    if (panel_kind() == PANEL_TM1628)      /* front_panel.py's URZ0083Q labels */
+        return bit == PANEL_BUTTON_UP ? "UP (KS9/K2)" : bit == PANEL_BUTTON_DOWN ? "DOWN (KS9/K1)" : "POWER (KS10/K1)";
     return bit == PANEL_BUTTON_UP ? "UP (GPIO 31)" : "DOWN (GPIO 9)";
+}
+
+/* The board, as panel_init found it (the display set-up and the panel go by it) */
+static const char *board_text(void)
+{
+    switch (panel_kind()) {
+    case PANEL_TM1650: return "TM1650 front panel on GPIO 31 / 9 (Opticum HD N2 type)";
+    case PANEL_TM1628: return "Cabletech URZ0083Q (its flash header): TM1628 front panel, CLK / DIO / STB on GPIO 31 / 9 / 11";
+    }
+    return "no TM1650; two buttons on GPIO 31 / 9 (Comsat TE 1050 HD type)";
+}
+
+/* POWER on the URZ0083Q's panel: standby -- the picture off, "oFF " and the
+   standby LED on the panel, as the original shows it (it then stops; the
+   demo goes on: the command line, USB, the network) -- and back */
+static int standby;
+static char standby_saved[5];
+
+static void standby_toggle(void)
+{
+    standby = !standby;
+    if (standby) {
+        const char *now = panel_current();
+        for (int i = 0; i < 5; i++)
+            standby_saved[i] = now[i];
+        gfx_enable(0);
+        panel_text("oFF ");
+        panel_standby_led(1);
+    } else {
+        gfx_enable(1);
+        panel_standby_led(0);
+        panel_text(standby_saved);
+    }
+    uprintf("[panel] %s\n", standby ? "standby: picture off (POWER again: on)" : "picture on again");
 }
 
 static void event_begin(void)
@@ -317,7 +354,7 @@ static int poll_buttons(void)
     int changed = now ^ buttons_held;
     buttons_held = now;
     event_begin();
-    for (int bit = PANEL_BUTTON_UP; bit <= PANEL_BUTTON_DOWN; bit <<= 1) {
+    for (int bit = PANEL_BUTTON_UP; bit <= PANEL_BUTTON_POWER; bit <<= 1) {
         if (!(changed & bit))
             continue;
         int down = (now & bit) != 0;
@@ -325,6 +362,8 @@ static int poll_buttons(void)
             panel_presses++;
         uprintf("[panel] button %s %s\n", button_name(bit), down ? "pressed" : "released");
         usnprintf(panel_key_text, sizeof(panel_key_text), "%s %s", button_name(bit), down ? "pressed" : "released");
+        if (down && bit == PANEL_BUTTON_POWER)
+            standby_toggle();
     }
     update_panel_box();
     return 1;
@@ -333,7 +372,7 @@ static int poll_buttons(void)
 /* Returns 1 when it printed an event. */
 static int poll_panel(void)
 {
-    if (!panel_present())
+    if (panel_kind() != PANEL_TM1650)
         return poll_buttons();
     int key = panel_read_key();
     if (key == last_key)
@@ -1051,7 +1090,7 @@ static const struct command commands[] = {
     {"history", "[n | -c]", "the commands typed before, numbered (the last n; -c: forget them).  Up / Down "
      "recall the ones that start with what is typed, Ctrl-R looks for one holding what is typed next, "
      "!! / !n / !-n / !text run one again", cmd_history},
-    {"video", "init [opticum|comsat] [rev0|rev1]", "experimental: the original firmware's display and HDMI set-up",
+    {"video", "init [opticum|comsat|urz0083q] [rev0|rev1]", "experimental: the original firmware's display and HDMI set-up",
      cmd_video},
     {"reboot", "", "restart through the original bootloader", cmd_reboot},
     {"restart", "", "the same as reboot", cmd_reboot},
@@ -1234,8 +1273,7 @@ static void cmd_info(int argc, char **argv)
     uprintf("CPU %u MHz (strap 0x%08x), CP0 Count %u kHz\n", cpu_mhz(), REG32(SYS_STRAP), ticks_per_ms());
     uprintf("application 0x%08x..0x%08x (%u bytes), picture at 0x%08x, region head 0x%08x\n",
             (u32)_start, (u32)__bss_end, (u32)(__bss_end - _start), gfx_fb_phys(), gfx_head_phys());
-    uprintf("board: %s\n", panel_present() ? "TM1650 front panel on GPIO 31 / 9 (Opticum HD N2 type)"
-                                          : "no TM1650; two buttons on GPIO 31 / 9 (Comsat TE 1050 HD type)");
+    uprintf("board: %s\n", board_text());
     uprintf("display layer register 0xb8006300: 0x%08x at the demo's start, 0x%08x now\n",
             gfx_enable_at_start(), REG32(GMA0_ENABLE));
     uprintf("uptime %u ms\n", (u32)now_ms());
@@ -1353,11 +1391,13 @@ static void cmd_keys(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    if (!panel_present()) {
+    if (panel_kind() != PANEL_TM1650) {
         int held = panel_buttons();
-        uprintf("buttons: UP (GPIO 31) %s, DOWN (GPIO 9) %s; %u presses so far\n",
-                (held & PANEL_BUTTON_UP) ? "pressed" : "released",
-                (held & PANEL_BUTTON_DOWN) ? "pressed" : "released", panel_presses);
+        uprintf("buttons: %s %s, %s %s", button_name(PANEL_BUTTON_UP), (held & PANEL_BUTTON_UP) ? "pressed" : "released",
+                button_name(PANEL_BUTTON_DOWN), (held & PANEL_BUTTON_DOWN) ? "pressed" : "released");
+        if (panel_kind() == PANEL_TM1628)
+            uprintf(", %s %s", button_name(PANEL_BUTTON_POWER), (held & PANEL_BUTTON_POWER) ? "pressed" : "released");
+        uprintf("; %u presses so far%s\n", panel_presses, standby ? " (standby: POWER switches the picture on)" : "");
         return;
     }
     int key = panel_read_key();
@@ -1614,7 +1654,8 @@ static void restart(const char *why)
    transmitter up to its start -- out of soft reset, unmuted), then puts the
    demo's own OSD layer back.  There is
    a table per board, each from the board's own firmware; the board is told
-   by the front panel (a TM1650 answers on the Opticum, not on the Comsat).
+   by the front panel (a TM1650 answers on the Opticum, not on the Comsat;
+   the URZ0083Q is named in its flash: panel.c).
    The firmwares branch on the chip's revision (the TV encoder, when the
    output is switched on), so each board has a table per revision and the
    chip's own is used (chip_rev; a real box reads 1, the emulator 0).
@@ -1627,19 +1668,35 @@ static void restart(const char *why)
    or without it. */
 struct video_board {
     const char *key, *name, *image;
-    const struct video_write *table[2];     /* chip revision 0, 1 */
-    u32 count[2];
+    const struct video_piece *table[2];     /* chip revision 0, 1: the pieces of its store list */
+    u32 pieces[2];
     u32 vcap_filter[2];                     /* where the table points VCAP at its filters (physical) */
+    u32 gpio_high;                          /* GPIO bank-0 outputs its original drives high with the picture */
 };
 
 static const struct video_board video_boards[] = {
     {"opticum", "Opticum HD N2", "dump_maciej.bin", {video_init_opticum_rev0, video_init_opticum_rev1},
-     {VIDEO_INIT_OPTICUM_REV0_COUNT, VIDEO_INIT_OPTICUM_REV1_COUNT},
-     {VIDEO_INIT_OPTICUM_REV0_VCAP_FILTER, VIDEO_INIT_OPTICUM_REV1_VCAP_FILTER}},
+     {VIDEO_INIT_OPTICUM_REV0_PIECES, VIDEO_INIT_OPTICUM_REV1_PIECES},
+     {VIDEO_INIT_OPTICUM_REV0_VCAP_FILTER, VIDEO_INIT_OPTICUM_REV1_VCAP_FILTER}, 0},
     {"comsat", "Comsat TE 1050 HD", "dump.bin", {video_init_comsat_rev0, video_init_comsat_rev1},
-     {VIDEO_INIT_COMSAT_REV0_COUNT, VIDEO_INIT_COMSAT_REV1_COUNT},
-     {VIDEO_INIT_COMSAT_REV0_VCAP_FILTER, VIDEO_INIT_COMSAT_REV1_VCAP_FILTER}},
+     {VIDEO_INIT_COMSAT_REV0_PIECES, VIDEO_INIT_COMSAT_REV1_PIECES},
+     {VIDEO_INIT_COMSAT_REV0_VCAP_FILTER, VIDEO_INIT_COMSAT_REV1_VCAP_FILTER}, 0},
+    /* recorded at 720p@50 (set in its own menu first); GPIO 10: its board configuration's pin the
+       application drives high just before its picture goes on (the Comsat's leaves it low) */
+    {"urz0083q", "Cabletech URZ0083Q", "jarekgol_20261203.bin", {video_init_urz0083q_rev0, video_init_urz0083q_rev1},
+     {VIDEO_INIT_URZ0083Q_REV0_PIECES, VIDEO_INIT_URZ0083Q_REV1_PIECES},
+     {VIDEO_INIT_URZ0083Q_REV0_VCAP_FILTER, VIDEO_INIT_URZ0083Q_REV1_VCAP_FILTER}, 1u << 10},
 };
+
+/* this board's display set-up */
+static const struct video_board *this_board(void)
+{
+    switch (panel_kind()) {
+    case PANEL_TM1650: return &video_boards[0];
+    case PANEL_TM1628: return &video_boards[2];
+    }
+    return &video_boards[1];
+}
 
 #define HDMI_CTRL 0xB802A007u              /* bit 0: the transmitter's soft reset */
 
@@ -1666,13 +1723,16 @@ static void vcap_start(void)
 /* replay a board's display set-up (video_init.h) and switch the picture on */
 static void video_setup(const struct video_board *board, int rev)
 {
-    const struct video_write *table = board->table[rev];
-    u32 count = board->count[rev], stores = 0, waited = 0;
-    for (u32 i = 0; i < count; i++)
-        if (table[i].size)
-            stores++;
-        else
-            waited += table[i].value;
+    const struct video_piece *table = board->table[rev];
+    u32 pieces = board->pieces[rev], stores = 0, waited = 0;
+    for (u32 p = 0; p < pieces; p++)
+        for (u32 i = 0; i < table[p].count; i++) {
+            const struct video_write *w = &table[p].from[table[p].start + i];
+            if (w->size)
+                stores++;
+            else
+                waited += w->value;
+        }
     uprintf("replaying %u register stores of the %s's display set-up (%s, chip revision %d, with %u ms of\n"
             "its pauses)...\n", stores, board->name, board->image, rev, waited);
     uart_flush();
@@ -1680,21 +1740,26 @@ static void video_setup(const struct video_board *board, int rev)
     volatile short *filter = (volatile short *)KSEG1(board->vcap_filter[rev]);
     for (u32 i = 0; i < VIDEO_VCAP_FILTER_SIZE / 2; i++)
         filter[i] = video_vcap_filter[i];
-    for (u32 i = 0; i < count; i++) {
-        const struct video_write *w = &table[i];
-        u32 a = 0xB8000000u | w->offset;
-        if (w->size == 0)
-            delay_ms(w->value);
-        else if (w->size == 1)
-            REG8(a) = (u8)w->value;
-        else if (w->size == 2)
-            REG16(a) = (u16)w->value;
-        else
-            REG32(a) = w->value;
-    }
+    for (u32 p = 0; p < pieces; p++)
+        for (u32 i = 0; i < table[p].count; i++) {
+            const struct video_write *w = &table[p].from[table[p].start + i];
+            u32 a = 0xB8000000u | w->offset;
+            if (w->size == 0)
+                delay_ms(w->value);
+            else if (w->size == 1)
+                REG8(a) = (u8)w->value;
+            else if (w->size == 2)
+                REG16(a) = (u16)w->value;
+            else
+                REG32(a) = w->value;
+        }
     /* GPIO 17 low: both originals drive it low (the bootloaders leave it
        high) as their picture goes on -- the GPIO stores are not in the table */
     REG32(GPIO0_DO) = REG32(GPIO0_DO) & ~(1u << 17);
+    if (board->gpio_high && board == this_board()) {      /* (only on the board itself: a pin of its own) */
+        REG32(GPIO0_DO) = REG32(GPIO0_DO) | board->gpio_high;
+        REG32(GPIO0_DIR) = REG32(GPIO0_DIR) | board->gpio_high;
+    }
     vcap_start();
     gfx_enable(1);                           /* (also the layer register 0xB8006308) */
     draw_screen();
@@ -1708,7 +1773,7 @@ static void video_setup(const struct video_board *board, int rev)
 
 static void cmd_video(int argc, char **argv)
 {
-    const struct video_board *board = &video_boards[panel_present() ? 0 : 1];
+    const struct video_board *board = this_board();
     int rev = chip_rev(), bad = 0;
     for (int i = 2; i < argc; i++) {
         if (str_eq(argv[i], "rev0") || str_eq(argv[i], "rev1")) {
@@ -1725,10 +1790,9 @@ static void cmd_video(int argc, char **argv)
             bad = 1;
     }
     if (argc < 2 || !str_eq(argv[1], "init") || bad) {
-        uprintf("usage: video init [opticum|comsat] [rev0|rev1]   (replay the original firmware's display\n"
+        uprintf("usage: video init [opticum|comsat|urz0083q] [rev0|rev1]   (replay the original firmware's display\n"
                 "set-up with the HDMI transmitter's start, as the demo does when it starts; without a name:\n"
-                "this board's, %s, for this chip's revision, rev%d)\n", panel_present() ? "opticum" : "comsat",
-                chip_rev());
+                "this board's, %s, for this chip's revision, rev%d)\n", this_board()->key, chip_rev());
         return;
     }
     video_setup(board, rev);
@@ -3485,15 +3549,19 @@ void app_main(void)
         uprintf("Watchdog left off: its counter does not count here\n");
     gfx_init();
     console_start();                            /* the TV shows the console, from the boot messages on */
-    if (!panel_init())
+    int panel = panel_init();
+    if (panel == PANEL_NONE)
         uart_puts("No TM1650 front panel: GPIO 31 / 9 are read as two buttons (Comsat TE 1050 HD type board)\r\n");
+    else if (panel == PANEL_TM1628)
+        uart_puts("Cabletech URZ0083Q (named in its flash): TM1628 front panel on GPIO 31 / 9 / 11, "
+                  "keys UP / DOWN / POWER\r\n");
     ir_init();
     draw_screen();
     uprintf("Demo: command line, TV picture, front panel, remote control, USB port. Type 'help'.\n");
     /* the picture on the TV: the bootloader never switches the video output
        on, so this board's display set-up runs now -- before USB, as in the
        originals, whose set-up's system stores would knock a USB device out */
-    video_setup(&video_boards[panel_present() ? 0 : 1], chip_rev());
+    video_setup(this_board(), chip_rev());
     if (usb_connected()) {                      /* plugged in before the demo started (a keyboard) */
         uprintf("[usb] device connected\n");
         usb_enumerate();

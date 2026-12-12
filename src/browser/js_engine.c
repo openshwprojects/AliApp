@@ -4318,6 +4318,7 @@ static struct js_val js_exec_builtin(struct js_vm *vm, u8 bid, s16 bound, struct
         struct web_response resp;
         js_memset(&req, 0, sizeof(req));
         req.url = full_u;
+        req.dest = "empty";
         req.method = method;
         req.body = body_len ? (const u8 *)body_buf : 0;
         req.body_len = body_len;
@@ -4417,7 +4418,7 @@ static struct js_val js_exec_builtin(struct js_vm *vm, u8 bid, s16 bound, struct
 
         struct web_request req; struct web_response resp;
         js_memset(&req, 0, sizeof(req));
-        req.url = full_u; req.method = m;
+        req.url = full_u; req.method = m; req.dest = "empty";
         req.body = blen ? (const u8 *)bbuf : 0; req.body_len = blen;
         req.max_bytes = 256 * 1024; req.check_cert = 1;
         int ok = web_fetch(&req, &resp);
@@ -5548,7 +5549,7 @@ void js_vm_init(struct js_vm *vm, struct dom_doc *doc, struct layout_state *ls, 
         js_arr_set_idx(vm, langs, 1, js_mk_cstr(vm, "pl-PL"));
     }
     struct js_val langsv = {JV_OBJ, 0, 0, {0}}; langsv.u.idx = langs;
-    js_obj_set_key(vm, nav, "userAgent", js_mk_cstr(vm, "AliBrowser/1.0 (MIPS32 S3811)"));
+    js_obj_set_key(vm, nav, "userAgent", js_mk_cstr(vm, WEB_USER_AGENT));
     js_obj_set_key(vm, nav, "language", js_mk_cstr(vm, "en-US"));
     js_obj_set_key(vm, nav, "languages", langsv);
     js_obj_set_key(vm, nav, "onLine", jv_bool(1));

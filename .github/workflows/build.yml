@@ -6,6 +6,8 @@ name: Build
 #   AliApp_M3801.maincode.bin  main code chunk for the UART bootloader (tools/aliapp_uart.py)
 #   AliApp_M3801.json          manifest: sizes, addresses, SHA-256
 #   AliApp_M3801_uart.zip      portable UART kit (updater, payload, README_UART.txt)
+# and for the Cabletech URZ0083Q, packed into its own flash (its bootloader, LZO main code at 0x20000):
+#   AliApp_URZ0083Q.abs / .bin / .maincode.bin / .json
 # They are the run's "AliApp_M3801-..." artifact. A push to main also publishes them as release
 # build-<run number> (marked latest: .../releases/latest/download/AliApp_M3801.abs is always the newest);
 # a pushed tag v* as release <tag>.
@@ -102,6 +104,10 @@ jobs:
           - `AliApp_M3801.bin`: the same 4 MiB image for an external programmer.
           - `AliApp_M3801.maincode.bin` / `AliApp_M3801_uart.zip`: only the main code,
             through the box's own UART bootloader (README_UART.txt in the ZIP).
+          - `AliApp_URZ0083Q.abs` / `.bin`: the same for the Cabletech URZ0083Q, in that box's own flash
+            layout with its own bootloader (USB upgrade: MENU > Narzedzia > Aktualizacja oprogramowania
+            przez USB, mode AllCode); `AliApp_URZ0083Q.maincode.bin` through its UART bootloader
+            (tools/aliapp_uart.py).
 
           Built with Ubuntu's mipsel-linux-gnu GCC (build.json), so its bytes differ from a build with
           another compiler; SHA256SUMS.txt lists these files' checksums.

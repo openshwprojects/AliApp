@@ -57,6 +57,19 @@ struct tls_sess_entry {
     br_ssl_session_parameters params;
 };
 
+/* the duplicate-certificate filter in front of the X.509 check (dedup_class, below) */
+#define DEDUP_CERT_MAX 8192
+#define DEDUP_SEEN_MAX 8
+struct dedup {
+    const br_x509_class *vtable;
+    const br_x509_class **inner;        /* the minimal engine */
+    u32 len, at;                        /* the certificate coming in: its length, the bytes so far */
+    int buffered;                       /* 1: held in buf until its end */
+    int seen_n;
+    u32 seen[DEDUP_SEEN_MAX][2];        /* the chain's certificates so far: length, hash */
+    u8 buf[DEDUP_CERT_MAX];
+};
+
 #define TLS_ARENA_MAGIC  0x544C5331u
 #define TLS_ARENA_OFFSET 0x00080000u
 struct tls_arena {
@@ -66,6 +79,7 @@ struct tls_arena {
     br_x509_trust_anchor anchors[ANCHORS_MAX];
     br_ssl_client_context cc;
     br_x509_minimal_context xc;
+    struct dedup dd;
     u8 iobuf[BR_SSL_BUFSIZE_BIDI];
 };
 typedef char check_tls_arena_fits[(TLS_ARENA_OFFSET + sizeof(struct tls_arena) <= BROWSER_STATE_SIZE) ? 1 : -1];
@@ -76,6 +90,7 @@ typedef char check_tls_arena_fits[(TLS_ARENA_OFFSET + sizeof(struct tls_arena) <
 #define sess_tick  (ta.sess_tick)
 #define cc         (ta.cc)
 #define xc         (ta.xc)
+#define dd         (ta.dd)
 #define iobuf      (ta.iobuf)
 
 static int tls_boot_ready;
@@ -186,6 +201,80 @@ static const br_x509_pkey *nc_get_pkey(const br_x509_class *const *ctx, unsigned
 
 static const br_x509_class nocheck_class = {
     sizeof(struct nocheck), nc_start_chain, nc_start_cert, nc_append, nc_end_cert, nc_end_chain, nc_get_pkey
+};
+
+/* ---- in front of the X.509 check: a certificate the server already sent in this chain is left out ----
+   BearSSL takes the chain strictly in order (each certificate's issuer must be the next one's subject);
+   some servers send their own certificate twice (wykop.pl: *.wykop.pl, *.wykop.pl, its CA, a cross-
+   signed root), which it refuses with BR_ERR_X509_DN_MISMATCH (55) -- browsers skip the copy.  Each
+   certificate up to DEDUP_CERT_MAX bytes is held until it is complete; one with the length and hash of an
+   earlier one is dropped, the others go on to the minimal engine as they came (a longer one streams
+   through unexamined). */
+static void dd_start_chain(const br_x509_class **ctx, const char *server_name)
+{
+    struct dedup *x = (struct dedup *)(void *)ctx;
+    x->seen_n = 0;
+    (*x->inner)->start_chain(x->inner, server_name);
+}
+
+static void dd_start_cert(const br_x509_class **ctx, uint32_t length)
+{
+    struct dedup *x = (struct dedup *)(void *)ctx;
+    x->len = length;
+    x->at = 0;
+    x->buffered = length <= DEDUP_CERT_MAX;
+    if (!x->buffered)
+        (*x->inner)->start_cert(x->inner, length);
+}
+
+static void dd_append(const br_x509_class **ctx, const unsigned char *buf, size_t len)
+{
+    struct dedup *x = (struct dedup *)(void *)ctx;
+    if (!x->buffered) {
+        (*x->inner)->append(x->inner, buf, len);
+        return;
+    }
+    for (size_t i = 0; i < len && x->at < x->len; i++)
+        x->buf[x->at++] = buf[i];
+}
+
+static void dd_end_cert(const br_x509_class **ctx)
+{
+    struct dedup *x = (struct dedup *)(void *)ctx;
+    if (!x->buffered) {
+        (*x->inner)->end_cert(x->inner);
+        return;
+    }
+    u32 h = 2166136261u;                 /* FNV-1a */
+    for (u32 i = 0; i < x->at; i++)
+        h = (h ^ x->buf[i]) * 16777619u;
+    for (int i = 0; i < x->seen_n; i++)
+        if (x->seen[i][0] == x->at && x->seen[i][1] == h)
+            return;                      /* the same certificate again: left out */
+    if (x->seen_n < DEDUP_SEEN_MAX) {
+        x->seen[x->seen_n][0] = x->at;
+        x->seen[x->seen_n][1] = h;
+        x->seen_n++;
+    }
+    (*x->inner)->start_cert(x->inner, x->at);
+    (*x->inner)->append(x->inner, x->buf, x->at);
+    (*x->inner)->end_cert(x->inner);
+}
+
+static unsigned dd_end_chain(const br_x509_class **ctx)
+{
+    struct dedup *x = (struct dedup *)(void *)ctx;
+    return (*x->inner)->end_chain(x->inner);
+}
+
+static const br_x509_pkey *dd_get_pkey(const br_x509_class *const *ctx, unsigned *usages)
+{
+    const struct dedup *x = (const struct dedup *)(const void *)ctx;
+    return (*x->inner)->get_pkey(x->inner, usages);
+}
+
+static const br_x509_class dedup_class = {
+    sizeof(struct dedup), dd_start_chain, dd_start_cert, dd_append, dd_end_cert, dd_end_chain, dd_get_pkey
 };
 
 /* ---- randomness ---- */
@@ -477,6 +566,10 @@ int tls_begin_quiet(int c, const char *host, int check, int quiet)
     if (!check) {
         nc.vtable = &nocheck_class;
         br_ssl_engine_set_x509(&cc.eng, &nc.vtable);
+    } else {
+        dd.vtable = &dedup_class;
+        dd.inner = &xc.vtable;
+        br_ssl_engine_set_x509(&cc.eng, &dd.vtable);
     }
     br_ssl_engine_set_protocol_names(&cc.eng, alpn_http11, 1);
     br_ssl_engine_set_buffer(&cc.eng, iobuf, BR_SSL_BUFSIZE_BIDI, 1);

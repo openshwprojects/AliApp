@@ -155,6 +155,34 @@ static int wf_append_u32(char *dst, int at, int cap, u32 v)
     dst[at] = 0;
     return at;
 }
+
+/* Sec-Fetch-Site as Firefox sends it: "none" for a request nobody's page made
+   (a typed address, a bookmark), else "same-origin" when the referring page
+   is on the same host, "cross-site" when not (hosts compared without case;
+   the scheme and port are not looked at) */
+static const char *wf_fetch_site(const char *referer, const char *host)
+{
+    if (!referer || !referer[0])
+        return "none";
+    const char *p = referer;
+    for (const char *q = referer; *q && *q != '/'; q++)
+        if (q[0] == ':' && q[1] == '/' && q[2] == '/') {
+            p = q + 3;
+            break;
+        }
+    const char *h = host;
+    while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#' && *h) {
+        char a = *p++, b = *h++;
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b + 32);
+        if (a != b)
+            return "cross-site";
+    }
+    int end = !*p || *p == '/' || *p == ':' || *p == '?' || *p == '#';
+    return end && !*h ? "same-origin" : "cross-site";
+}
 #endif
 
 static int wf_starts_ci(const char *s, const char *p)
@@ -1514,6 +1542,10 @@ retry_fresh:
                     break;
                 }
             }
+            if (!dns_cached && wf_eq_ci(connect_host, "elektroda.pl")) {   /* TEMPORARY TEST: via the PC relay */
+                ip[0] = 192; ip[1] = 168; ip[2] = 0; ip[3] = 213;
+                dns_cached = 1;
+            }
             if (!dns_cached) {
                 if (w->poll_fn) {
                     int ok_dns = 0;
@@ -1599,7 +1631,7 @@ retry_fresh:
         at = wf_append_u32(w->req, at, WF_REQ_MAX, port);
     }
     at = wf_append(w->req, at, WF_REQ_MAX,
-                   "\r\nUser-Agent: Mozilla/5.0 (MIPS32; S3811) AppleWebKit/537.36 AliBrowser/1.0\r\nAccept: ");
+                   "\r\nUser-Agent: " WEB_USER_AGENT "\r\nAccept: ");
     at = wf_append(w->req, at, WF_REQ_MAX,
                    req->accept ? req->accept :
                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8");
@@ -1615,6 +1647,22 @@ retry_fresh:
     if (web_cookie_header(url, cookie_buf, sizeof(cookie_buf)) > 0) {
         at = wf_append(w->req, at, WF_REQ_MAX, "Cookie: ");
         at = wf_append(w->req, at, WF_REQ_MAX, cookie_buf);
+        at = wf_append(w->req, at, WF_REQ_MAX, "\r\n");
+    }
+    /* Fetch metadata, as Firefox sends it: some sites' bot filters (elektroda.pl's
+       Akamai) never answer a request without it -- the connection just stays silent */
+    if (!req->dest || !req->dest[0] || wf_eq_ci(req->dest, "document")) {
+        at = wf_append(w->req, at, WF_REQ_MAX, "Upgrade-Insecure-Requests: 1\r\n"
+                       "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: ");
+        at = wf_append(w->req, at, WF_REQ_MAX, wf_fetch_site(req->referer, host));
+        at = wf_append(w->req, at, WF_REQ_MAX, "\r\nSec-Fetch-User: ?1\r\n");
+    } else {
+        at = wf_append(w->req, at, WF_REQ_MAX, "Sec-Fetch-Dest: ");
+        at = wf_append(w->req, at, WF_REQ_MAX, req->dest);
+        at = wf_append(w->req, at, WF_REQ_MAX, wf_eq_ci(req->dest, "empty") ? "\r\nSec-Fetch-Mode: cors"
+                                                                          : "\r\nSec-Fetch-Mode: no-cors");
+        at = wf_append(w->req, at, WF_REQ_MAX, "\r\nSec-Fetch-Site: ");
+        at = wf_append(w->req, at, WF_REQ_MAX, wf_fetch_site(req->referer, host));
         at = wf_append(w->req, at, WF_REQ_MAX, "\r\n");
     }
     if (method_post) {

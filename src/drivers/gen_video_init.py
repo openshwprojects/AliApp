@@ -6,8 +6,21 @@ board's own firmware:
 
     opticum   dumps/dump_maciej.bin   maciej_333's Opticum HD N2 (TM1650 panel)
     comsat    dumps/dump.bin          the Comsat TE 1050 HD (two buttons, no panel chip)
+    urz0083q  dumps/CABLETECH URZ0083Q/jarekgol_20261203.bin
+                                      jarekgol's Cabletech URZ0083Q (TM1628 panel)
 
-(both in AliSimulator's dumps/: the recording runs in its emulator).
+(all in AliSimulator's dumps/: the recording runs in its emulator).
+
+The URZ0083Q's application starts its output at the resolution of its
+settings -- 1080p@50 in that box's flash, which the demo's 1280 x 720 picture
+does not fit -- so its flash is first set to 720p@50 the way a user would:
+urz0083q_720p() starts it in the emulator and walks its menu with the remote
+(MENU, Ustawienia Systemu, System TV, Rozdzielczość four steps to the left,
+each confirmed with Tak), which saves a new system-data record in its flash;
+the recording then starts from that flash.  Its tables differ from the
+Comsat's in the TV encoder (0xB8008004 bit 5 set; 0xB8008085 left at 0xF0,
+where the Comsat's ends at 0xF8) -- its SCART carries CVBS -- besides the
+buffer addresses and the HDMI transmitter's packet set-up.
 
 The firmwares branch on the S3811's revision (sys_ic_get_rev_id: the low byte
 of the chip ID word 0xB8000000, 0 -> IC_REV_0, else IC_REV_1): the TV
@@ -100,7 +113,9 @@ from chips.base import ReadyBits                          # noqa: E402
 BOARDS = [
     ("opticum", "dump_maciej.bin", "Opticum HD N2"),
     ("comsat", "dump.bin", "Comsat TE 1050 HD"),
+    ("urz0083q", "CABLETECH URZ0083Q/jarekgol_20261203.bin", "Cabletech URZ0083Q"),
 ]
+TIMING_720P50 = 0x02EE0F78                     # 0xB800600C of every table: 750 lines of 3960 clocks
 REVISIONS = (0, 1)
 RANGES = [(0x0000, 0x00FF), (0x0400, 0x0403), (0x6000, 0x6FFF), (0x7000, 0x7FFF), (0x8000, 0x80FF),
           (0xF000, 0xF0FF), (0x2A000, 0x2A0FF)]
@@ -118,12 +133,52 @@ RESET_VALUES = {int(a, 16): int(v, 16) for a, v in json.loads(
     Path(__file__).with_name("s3811_rev1_reset_values.json").read_text(encoding="utf-8"))["words"].items()}
 
 
-def record(image_name, revision):
+def urz0083q_720p(image_name):
+    """The URZ0083Q's flash with its resolution set to 720p@50 through its own
+    menu (see the module doc), as bytes."""
+    from front_panel import make_panel
+    image = ROOT / "dumps" / image_name
+    sim = AliMipsSimulator(rom_size=flash_size_for(str(image)), log_handler=lambda m: None, engine="cpp")
+    sim.setSPIDump(False)
+    sim.setI2CDump(False)
+    panel, _keys, _desc = make_panel(str(image), log_handler=lambda m: None)
+    panel.dump_enabled = False
+    sim.setGpioHandler(panel.on_gpio_write)
+    sim.loadFile(str(image))                     # (the remote's coding goes by the file's name)
+    before = bytes(sim.rom_image[:flash_size_for(str(image))])
+
+    def run_for(seconds):
+        end = sim._vtime() + seconds
+        while sim._vtime() < end:
+            sim.run(max_instructions=sim.instruction_count + 10 ** 11, max_vtime=min(end, sim._vtime() + 1))
+
+    run_for(60)                                  # past its start and the tuning of channel 1
+    steps = [("MENU", 15), ("DOWN", 8), ("DOWN", 8), ("OK", 12),     # Ustawienia Systemu
+             ("DOWN", 6), ("OK", 12)]                                # System TV: Rozdzielczość
+    steps += [("LEFT", 5), ("LEFT", 2), ("OK", 10)] * 4             # 1080i@60, 1080i@50, 720p@60, 720p@50
+    steps += [("EXIT", 8)] * 3 + [(None, 20)]
+    for key, seconds in steps:
+        if key:
+            sim.press_key(key)
+        run_for(seconds)
+    after = bytes(sim.rom_image[:len(before)])
+    if after == before:
+        raise SystemExit(f"{image_name}: the resolution change saved nothing to the flash")
+    return after
+
+
+def record(image_name, revision, flash=None):
     """[(vtime, offset, size, value)] of the application's display set-up, up to
     AFTER_START s after the HDMI transmitter's start, on a chip of `revision`;
     the values it wrote to the GMA layer's enable register; and (address,
-    bytes) of VCAP's filter table as the application left it in RAM."""
+    bytes) of VCAP's filter table as the application left it in RAM.  `flash`:
+    the image to start from instead of the file (the URZ0083Q's at 720p)."""
     image = ROOT / "dumps" / image_name
+    if flash is not None:
+        import tempfile
+        tmp = Path(tempfile.mkdtemp()) / Path(image_name).name
+        tmp.write_bytes(flash)
+        image = tmp
     sim = AliMipsSimulator(rom_size=flash_size_for(str(image)), log_handler=lambda m: None, engine="cpp")
     sim.setSPIDump(False)
     sim.setI2CDump(False)
@@ -138,6 +193,9 @@ def record(image_name, revision):
 
     sim.setUartHandler(on_uart)
     sim.loadFile(str(image))
+    if flash is not None:
+        import shutil
+        shutil.rmtree(image.parent, ignore_errors=True)   # (read whole by loadFile)
     sim.poke(0xB8000000, ((0x3811 << 16) | revision).to_bytes(4, "little"))   # the chip ID word
     for address, value in RESET_VALUES.items():   # the chip's own reset values (see the module doc)
         sim.poke(address, value.to_bytes(4, "little"))
@@ -174,6 +232,10 @@ def record(image_name, revision):
     if state["unmutes"] < 3:
         raise SystemExit(f"{image_name} rev {revision}: the HDMI transmitter did not start "
                          f"(unmute pulses: {state['unmutes']})")
+    timing = [value for _t, off, size, value in writes if off == 0x600C and size == 4]
+    if not timing or timing[-1] != TIMING_720P50:
+        raise SystemExit(f"{image_name} rev {revision}: the output timing is not 720p@50 "
+                         f"({[hex(v) for v in timing]})")
     sd_on = [value for _t, off, size, value in writes if off == SD_DISPLAY and size == 4]
     if not sd_on or sd_on[-1] != SD_DISPLAY_ON:
         raise SystemExit(f"{image_name} rev {revision}: the SD display (0xB8007800) was not switched on "
@@ -204,6 +266,28 @@ def with_waits(writes):
     return out
 
 
+BASE = "comsat"            # the board whose tables are written out whole; the others refer to them
+
+
+def pieces_of(base, entries):
+    """`entries` as [(source, start, count)] slices of `base` ("base") and of a
+    list of its own entries ("own", returned too) -- the boards' tables are
+    98 % the same, and the demo's code and tables must stay below its stack
+    (link.ld), so the same stores are kept once."""
+    import difflib
+    pieces, own = [], []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=base, b=entries, autojunk=False).get_opcodes():
+        if tag == "equal":
+            pieces.append(("base", i1, i2 - i1))
+        elif j2 > j1:
+            pieces.append(("own", len(own), j2 - j1))
+            own.extend(entries[j1:j2])
+    expanded = [e for src, start, count in pieces for e in (base if src == "base" else own)[start:start + count]]
+    if expanded != list(entries) or max(count for _s, _st, count in pieces) > 0xFFFF:
+        raise SystemExit("pieces_of: the pieces do not give the table back")
+    return pieces, own
+
+
 def generate(tables):
     filters = {table for *_rest, (_address, table) in tables}
     if len(filters) != 1:
@@ -214,10 +298,14 @@ def generate(tables):
              "   per board and chip revision (offsets in the 0xB8000000 window, store",
              "   width, value; width 0 = wait `value` milliseconds).  VCAP's capture is",
              "   not in them (the originals switch it on from their display interrupt):",
-             "   the demo starts it after the replay.  Edit gen_video_init.py, not this",
-             "   file. */",
+             "   the demo starts it after the replay.  A table is a list of pieces, each",
+             "   `count` entries of a store list from `start` on, replayed in order: the",
+             f"   {BASE} tables' own lists are whole, the other boards' tables take the",
+             "   stretches they share with them from there.  Edit gen_video_init.py, not",
+             "   this file. */",
              "#ifndef VIDEO_INIT_H", "#define VIDEO_INIT_H", "",
-             "struct video_write { unsigned int offset : 24, size : 8; unsigned int value; };", "",
+             "struct video_write { unsigned int offset : 24, size : 8; unsigned int value; };",
+             "struct video_piece { const struct video_write *from; unsigned short start, count; };", "",
              "/* VCAP's filter table as the originals leave it in RAM at the address their",
              "   set-up stores to 0xB8007010 (VIDEO_INIT_*_VCAP_FILTER): 16-bit signed taps,",
              "   the same in all four recordings.  The demo copies it there before a replay. */",
@@ -226,18 +314,29 @@ def generate(tables):
     for i in range(0, len(taps), 12):
         lines.append("    " + ", ".join(str(v) for v in taps[i:i + 12]) + ",")
     lines += ["};", ""]
-    for key, rev, image, label, entries, gma, (address, _table) in tables:
+    base = {rev: entries for key, rev, _image, _label, entries, _gma, _f in tables if key == BASE}
+    for key, rev, image, label, entries, gma, (address, _table) in sorted(tables, key=lambda t: t[0] != BASE):
         name = f"{key}_rev{rev}"
         stores = sum(1 for e in entries if e[1])
         waits = [e[2] for e in entries if not e[1]]
+        if key == BASE:
+            pieces, own = [("own", 0, len(entries))], list(entries)
+        else:
+            pieces, own = pieces_of(base[rev], entries)
         lines += [f"/* {label}, chip revision {rev}: {image}, {stores} stores, {len(waits)} waits "
                   f"({sum(waits)} ms); its GMA layer 0 enable values: "
-                  f"{', '.join(f'0x{v:08x}' for v in sorted(set(gma)))} */",
-                  f"#define VIDEO_INIT_{name.upper()}_COUNT {len(entries)}",
-                  f"#define VIDEO_INIT_{name.upper()}_VCAP_FILTER 0x{address:08x}u",
-                  f"static const struct video_write video_init_{name}[VIDEO_INIT_{name.upper()}_COUNT] = {{"]
-        for off, size, value in entries:
-            lines.append(f"    {{0x{off:05x}, {size}, 0x{value:08x}}},")
+                  f"{', '.join(f'0x{v:08x}' for v in sorted(set(gma)))}"
+                  + ("" if key == BASE else f"; {len(own)} entries of its own, the rest {BASE}'s") + " */",
+                  f"#define VIDEO_INIT_{name.upper()}_VCAP_FILTER 0x{address:08x}u"]
+        if own:
+            lines.append(f"static const struct video_write video_writes_{name}[{len(own)}] = {{")
+            for off, size, value in own:
+                lines.append(f"    {{0x{off:05x}, {size}, 0x{value:08x}}},")
+            lines += ["};"]
+        lines += [f"#define VIDEO_INIT_{name.upper()}_PIECES {len(pieces)}",
+                  f"static const struct video_piece video_init_{name}[VIDEO_INIT_{name.upper()}_PIECES] = {{"]
+        for src, start, count in pieces:
+            lines.append(f"    {{video_writes_{name if src == 'own' else f'{BASE}_rev{rev}'}, {start}, {count}}},")
         lines += ["};", ""]
     lines += ["#endif", ""]
     return "\n".join(lines)
@@ -245,8 +344,8 @@ def generate(tables):
 
 def record_table(job):
     """One recording (a worker process's job): the table's entries and what else generate() needs."""
-    key, image, label, rev = job
-    writes, gma, vcap_filter = record(image, rev)
+    key, image, label, rev, flash = job
+    writes, gma, vcap_filter = record(image, rev, flash)
     entries = with_waits(writes)
     print(f"{key} rev {rev}: {image}: {sum(1 for e in entries if e[1])} stores, "
           f"{sum(e[2] for e in entries if not e[1])} ms of waits; GMA enable values "
@@ -256,9 +355,13 @@ def record_table(job):
 
 def main():
     import concurrent.futures
-    jobs = [(key, image, label, rev) for key, image, label in BOARDS for rev in REVISIONS]
-    with concurrent.futures.ProcessPoolExecutor(max_workers=len(jobs)) as pool:   # (a few minutes each)
-        tables = list(pool.map(record_table, jobs))
+    prepared = {"urz0083q": urz0083q_720p}       # boards whose flash is set up first (a few minutes)
+    with concurrent.futures.ProcessPoolExecutor(max_workers=len(BOARDS) * len(REVISIONS)) as pool:
+        flashes = {key: pool.submit(prepared[key], image) for key, image, _label in BOARDS if key in prepared}
+        flashes = {key: future.result() for key, future in flashes.items()}
+        print(f"set up first: {', '.join(flashes)}", flush=True)
+        jobs = [(key, image, label, rev, flashes.get(key)) for key, image, label in BOARDS for rev in REVISIONS]
+        tables = list(pool.map(record_table, jobs))      # (a few minutes each)
     out = Path(__file__).with_name("video_init.h")
     out.write_text(generate(tables), encoding="utf-8", newline="\n")
     print(f"wrote {out}")

@@ -1,9 +1,18 @@
-"""Inspect and replace the maincode in maciej_333's Opticum HD N2 dump.
+"""Inspect and replace the maincode in an M3801 box's 4 MiB flash image.
 
-This is deliberately specific to its 4 MiB M3801 flash layout.  It never
-changes the bootloader, HDCP chunk, radio background, or databases.  Header
-integers and CRCs are big endian, while the LZMA-alone size is little endian.
-See refs/BootLoader/inc/api/libchunk/chunk.h and loader3/bootloader.c.
+Two flash layouts are known, each with its own bootloader build (LAYOUTS):
+
+  opticum   maciej_333's Opticum HD N2 (base/dump_maciej.bin): main code at
+            0x50000 in a 0x240000-byte chunk, LZMA
+  vicwang   the vic.wang loaders -- Cabletech URZ0083Q (base/
+            cabletech_urz0083q.bin), Comsat TE 1050 HD, Strong SRT 8115 /
+            Prima VIII: main code at 0x20000 in a 0x300000-byte chunk, LZO1X
+            behind a 16-byte header (tools/lzo1x.py)
+
+The layout is told by the image's chunk table.  This never changes the
+bootloader, HDCP chunk, radio background, or databases.  Header integers and
+CRCs are big endian, while the LZMA-alone size and the LZO header are little
+endian.  See refs/BootLoader/inc/api/libchunk/chunk.h and loader3/bootloader.c.
 """
 from __future__ import annotations
 
@@ -14,9 +23,13 @@ import json
 import lzma
 from pathlib import Path
 import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lzo1x                                          # noqa: E402
 
 FLASH_SIZE = 0x400000
-MAIN_OFFSET = 0x50000
+MAIN_OFFSET = 0x50000                                # (the Opticum layout's; aliapp_uart.py flashes only it)
 MAIN_SPAN = 0x240000
 HEADER_SIZE = 128
 SECTOR_SIZE = 0x10000
@@ -114,21 +127,43 @@ def parse_chunks(flash: bytes, *, verify_crc: bool = True) -> list[Chunk]:
     raise ValueError("chunk chain does not terminate within flash")
 
 
-def validate_image(image: bytes) -> tuple[bytes, list[Chunk], int | None]:
+@dataclass(frozen=True)
+class Layout:
+    name: str
+    boards: str
+    chunks: tuple                                    # (offset, chunk ID) of each chunk in order
+    main_offset: int
+    main_span: int
+    compression: str                                 # "lzma" or "lzo"
+
+
+LAYOUTS = (
+    Layout("opticum", "Opticum HD N2 (dump_maciej.bin)",
+           ((0, 0x23010010), (0x4FE00, 0x09F60100), (0x50000, 0x01FE0101), (0x290000, 0x02FD0100),
+            (0x2A0000, 0x03FC0100), (0x2BFF80, 0x04FB0100)), MAIN_OFFSET, MAIN_SPAN, "lzma"),
+    Layout("vicwang", "Cabletech URZ0083Q, Comsat TE 1050 HD and the other vic.wang loaders",
+           ((0, 0x23010010), (0x1FE00, 0x09F60100), (0x20000, 0x01FE0101), (0x320000, 0x02FD0100),
+            (0x330000, 0x03FC0100), (0x34FF80, 0x04FB0100)), 0x20000, 0x300000, "lzo"),
+)
+
+
+def validate_image(image: bytes) -> tuple[bytes, list[Chunk], int | None, Layout]:
+    """(flash, chunks, UART CRC trailer, layout) of a known layout's image; ValueError otherwise."""
     flash, trailer = split_flash(image)
     chunks = parse_chunks(flash)
-    expected = [(0, 0x23010010), (0x4FE00, 0x09F60100),
-                (MAIN_OFFSET, 0x01FE0101), (0x290000, 0x02FD0100),
-                (0x2A0000, 0x03FC0100), (0x2BFF80, 0x04FB0100)]
-    if [(c.offset, c.chunk_id) for c in chunks] != expected or chunks[2].span != MAIN_SPAN:
-        raise ValueError("image does not have dump_maciej.bin's expected chunk layout")
-    return flash, chunks, trailer
+    table = tuple((c.offset, c.chunk_id) for c in chunks)
+    for layout in LAYOUTS:
+        if table == layout.chunks and chunks[2].span == layout.main_span:
+            return flash, chunks, trailer, layout
+    raise ValueError("image has neither the Opticum HD N2's nor the vic.wang loaders' chunk layout")
 
 
 def extract_application(image: bytes) -> bytes:
-    flash, chunks, _ = validate_image(image)
+    flash, chunks, _, layout = validate_image(image)
     chunk = chunks[2]
     stream = flash[chunk.offset + HEADER_SIZE:chunk.data_end]
+    if layout.compression == "lzo":
+        return lzo1x.unpack_payload(stream)
     if len(stream) < 13 or stream[0] >= 225:
         raise ValueError("invalid LZMA header")
     size = int.from_bytes(stream[5:13], "little")
@@ -166,46 +201,57 @@ def package_image(original: bytes, application: bytes) -> PackageResult:
     `payload` starts at flash_offset and is padded to a 64 KiB sector with
     unchanged source bytes.  Classic bootloader transfer uses header span to
     preserve the remaining original maincode allocation in its RAM buffer.
+    The application is packed the way the image's layout's loader unpacks it.
     """
-    flash, chunks, trailer = validate_image(original)
+    flash, chunks, trailer, layout = validate_image(original)
     old = chunks[2]
+    main = layout.main_offset
     if not application or len(application) > MAX_APP_SIZE:
         raise ValueError(f"application must contain 1..{MAX_APP_SIZE:#x} bytes")
     if old.load_address != LOAD_ADDRESS or old.entry_address != LOAD_ADDRESS:
         raise ValueError("this packager expects application load and entry at 0x80000200")
-    # Match the stock lc=0, lp=2, pb=2 probabilities: the loader allocates a
-    # fixed decoder work buffer which may be too small for Python defaults.
-    stream = bytearray(lzma.compress(application, format=lzma.FORMAT_ALONE, filters=[{
-        "id": lzma.FILTER_LZMA1, "dict_size": 0x800000, "lc": 0, "lp": 2, "pb": 2,
-    }]))
-    # This old decoder needs a known size; Python normally writes FFFF... .
-    stream[5:13] = len(application).to_bytes(8, "little")
+    if layout.compression == "lzo":
+        # the vic.wang loaders: a 16-byte header (sizes, Adler-32s) and an LZO1X stream, padded to 4 bytes
+        stream = lzo1x.pack_payload(application)
+        packing = {"lzo": {"stream_size": int.from_bytes(stream[0:4], "little"),
+                           "adler32_stream": int.from_bytes(stream[8:12], "little"),
+                           "adler32_application": int.from_bytes(stream[12:16], "little")}}
+    else:
+        # Match the stock lc=0, lp=2, pb=2 probabilities: the loader allocates a
+        # fixed decoder work buffer which may be too small for Python defaults.
+        stream = bytearray(lzma.compress(application, format=lzma.FORMAT_ALONE, filters=[{
+            "id": lzma.FILTER_LZMA1, "dict_size": 0x800000, "lc": 0, "lp": 2, "pb": 2,
+        }]))
+        # This old decoder needs a known size; Python normally writes FFFF... .
+        stream[5:13] = len(application).to_bytes(8, "little")
+        packing = {"lzma": {"lc": 0, "lp": 2, "pb": 2, "dictionary_size": 0x800000}}
     total = HEADER_SIZE + len(stream)
     if total > old.span:
         raise ValueError(f"compressed maincode ({total:#x} bytes) exceeds {old.span:#x}-byte allocation")
     updated = bytearray(flash)
-    updated[MAIN_OFFSET + HEADER_SIZE:MAIN_OFFSET + total] = stream
-    struct.pack_into(">I", updated, MAIN_OFFSET + 4, total - 16)
-    crc = crc32_mpeg2(updated[MAIN_OFFSET + 16:MAIN_OFFSET + total])
-    struct.pack_into(">I", updated, MAIN_OFFSET + 12, crc)
+    updated[main + HEADER_SIZE:main + total] = stream
+    struct.pack_into(">I", updated, main + 4, total - 16)
+    crc = crc32_mpeg2(updated[main + 16:main + total])
+    struct.pack_into(">I", updated, main + 12, crc)
     result = bytes(updated)
     payload_size = (total + SECTOR_SIZE - 1) // SECTOR_SIZE * SECTOR_SIZE
-    payload = result[MAIN_OFFSET:MAIN_OFFSET + payload_size]
-    new = Chunk(MAIN_OFFSET, old.chunk_id, total - 16, old.span, crc,
+    payload = result[main:main + payload_size]
+    new = Chunk(main, old.chunk_id, total - 16, old.span, crc,
                 old.name, old.load_address, old.entry_address)
     manifest = {
         "format": "aliapp-maincode-v1", "input_sha256": sha256(original),
         "input_uart_crc": trailer, "flash_sha256": sha256(result),
-        "flash_size": len(result), "flash_offset": MAIN_OFFSET,
+        "flash_size": len(result), "flash_offset": main,
         "payload_size": len(payload), "payload_sha256": sha256(payload),
         "application_size": len(application), "application_sha256": sha256(application),
         "compressed_size": len(stream), "load_address": old.load_address,
         "entry_address": old.entry_address, "chunk": new.as_dict(),
-        "preserved_prefix_sha256": sha256(result[:MAIN_OFFSET]),
-        "preserved_suffix_sha256": sha256(result[MAIN_OFFSET + MAIN_SPAN:]),
-        "lzma": {"lc": 0, "lp": 2, "pb": 2, "dictionary_size": 0x800000},
+        "preserved_prefix_sha256": sha256(result[:main]),
+        "preserved_suffix_sha256": sha256(result[main + layout.main_span:]),
+        **packing,
+        "layout": layout.name,
     }
-    return PackageResult(result, payload, MAIN_OFFSET, new, manifest)
+    return PackageResult(result, payload, main, new, manifest)
 
 
 def main() -> None:
@@ -223,9 +269,9 @@ def main() -> None:
     try:
         if args.command == "inspect":
             image = args.image.read_bytes()
-            flash, chunks, trailer = validate_image(image)
+            flash, chunks, trailer, layout = validate_image(image)
             application = extract_application(flash)
-            print(json.dumps({"size": len(image), "sha256": sha256(image),
+            print(json.dumps({"size": len(image), "sha256": sha256(image), "layout": layout.name,
                               "uart_crc": trailer, "application_size": len(application),
                               "chunks": [c.as_dict() for c in chunks]}, indent=2))
             return
@@ -243,7 +289,8 @@ def main() -> None:
         payload_path.write_bytes(packaged.payload)
         manifest_path.write_text(json.dumps(packaged.manifest, indent=2) + "\n", encoding="utf-8")
         print(f"Flash: {args.output} ({len(packaged.flash):#x} bytes)")
-        print(f"Maincode: {payload_path} ({len(packaged.payload):#x} bytes at {MAIN_OFFSET:#x})")
+        print(f"Maincode: {payload_path} ({len(packaged.payload):#x} bytes at {packaged.flash_offset:#x}, "
+              f"layout {packaged.manifest['layout']})")
         print(f"Manifest: {manifest_path}")
     except (ValueError, OSError, lzma.LZMAError) as exc:
         parser.exit(1, f"error: {exc}\n")

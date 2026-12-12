@@ -181,17 +181,24 @@ void console_service(void);             /* every main loop pass: the screen kept
 void console_redraw(void);              /* everything drawn again (after the view switched to it) */
 void console_scroll(int pages);         /* PgUp (1) / PgDn (-1): half a screen back or forward */
 
-/* panel.c (TM1650 over bit-banged I2C; or, on a board without it, two
-   buttons on the same pins: GPIO 31 = UP, GPIO 9 = DOWN, low when pressed) */
-#define PANEL_BUTTON_UP   1
-#define PANEL_BUTTON_DOWN 2
-int panel_init(void);           /* 1: a TM1650 answered; 0: none, the pins are inputs from now on */
-int panel_present(void);
+/* panel.c (TM1650 over bit-banged I2C; a TM1628 on three wires on the
+   Cabletech URZ0083Q; or, on a board with neither, two buttons on GPIO 31 =
+   UP, GPIO 9 = DOWN, low when pressed) */
+#define PANEL_NONE        0     /* two buttons, no display (Comsat TE 1050 HD) */
+#define PANEL_TM1650      1     /* Opticum HD N2 */
+#define PANEL_TM1628      2     /* Cabletech URZ0083Q: CLK GPIO 31, DIO 9, STB 11 */
+#define PANEL_BUTTON_UP    1
+#define PANEL_BUTTON_DOWN  2
+#define PANEL_BUTTON_POWER 4    /* (the TM1628 board's third key) */
+int panel_init(void);           /* the PANEL_* kind found; PANEL_NONE: the pins are inputs from now on */
+int panel_kind(void);
+int panel_present(void);        /* 1: a display chip (TM1650 or TM1628) */
 void panel_text(const char *four);
 const char *panel_current(void);
-int panel_read_key(void);       /* key byte (0x44..0x77, bit 6 = pressed), -1: no ACK / no chip */
-int panel_buttons(void);        /* without a TM1650: PANEL_BUTTON_* bits of the buttons held now */
+int panel_read_key(void);       /* TM1650: key byte (0x44..0x77, bit 6 = pressed), -1: no ACK / no chip */
+int panel_buttons(void);        /* PANEL_NONE / PANEL_TM1628: PANEL_BUTTON_* bits of the keys held now */
 void panel_brightness(int level);
+void panel_standby_led(int on); /* TM1628: the standby LED, as the original lights it with "oFF " */
 
 /* ir.c */
 struct ir_event {

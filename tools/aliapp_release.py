@@ -7,7 +7,9 @@ original application flashes from a FAT32 stick), the UART payload
 (.maincode.bin, what tools/aliapp_uart.py flashes), a manifest (.json: sizes,
 addresses, SHA-256, commands) and the portable ZIP (aliapp_uart.py, the
 payload and README_UART.txt), with fixed timestamps so the same inputs give
-the same bytes.
+the same bytes.  From v4 on also, for each board with a bootloader of its own
+(OTHER_BOARDS: the Cabletech URZ0083Q), that board's flash image packed into
+its own base image (.bin and the same bytes as .abs) and its manifest.
 
   python build.py --version v4 --demo
   python tools/aliapp_release.py --version v4 --app build/v4/app.bin
@@ -68,8 +70,9 @@ COMMANDS = {
                     "double-clicks, scrolls; F2 renames, F7 makes a directory, "
                     "Delete / F8 deletes (asks y/n), F5 / F6 mark a file to copy / move, Insert pastes it (another "
                     "disk too); Esc or 'console' brings the console back",
-        "panel": "front panel digits, brightness (boards with the TM1650)",
-        "keys": "front panel key state; without a TM1650 (Comsat TE 1050 HD) its two buttons on GPIO 31 / 9",
+        "panel": "front panel digits, brightness (boards with the TM1650, the Cabletech URZ0083Q's TM1628)",
+        "keys": "front panel key state; without a TM1650 (Comsat TE 1050 HD) its two buttons on GPIO 31 / 9; "
+                "the URZ0083Q's UP / DOWN / POWER (POWER: standby, the picture off and on)",
         "ir": "remote control receiver (raw timing on|off)",
         "usb": "USB port state, the descriptors of its device and, through a hub, of every device behind it; "
                "reset, init, kbd [report|interrupt|raw on|off] (a USB keyboard types into the command line, "
@@ -369,7 +372,7 @@ COMMANDS = {
         "clear": "clear the terminal",
         "history": "[n | -c]: the commands typed before, numbered (Up/Down recall the ones starting with what is typed, Ctrl-R searches, !! / !n / !text run one again; Tab completes commands, their choices and file names)",
         "video": "the original firmware's display and HDMI set-up, per board and chip revision "
-                 "(init [opticum|comsat] [rev0|rev1]); the demo runs this board's at start, before USB",
+                 "(init [opticum|comsat|urz0083q] [rev0|rev1]); the demo runs this board's at start, before USB",
         "reboot": "restart through the original bootloader", "restart": "the same as reboot",
         "bootloader": "restart into the original bootloader; hold 'c' (or run the updater) to stay in it",
         "prof": "[-f frame] [-c address length | -s event] [-e event0 event1] <command ...>: run the command with "
@@ -394,7 +397,38 @@ def zip_name(version: str) -> str:
     return f"maciej_uart_{version}.zip" if version in ("v1", "v2", "v3") else f"{stem(version)}_uart.zip"
 
 
+# Boards with a release image of their own from v4 on, beside the Opticum HD N2's (AliApp_M3801): the
+# file name stem, the base image in base/ (the board's own bootloader, HDCP chunk and databases are kept;
+# aliapp_image.py packs the main code the way that loader unpacks it) and the board's name.
+OTHER_BOARDS = (
+    # the vic.wang loader, LZO main code at 0x20000 (base/: the URZ0083Q dump of AliSimulator's
+    # dumps/CABLETECH URZ0083Q/Cabletech URZ0083Q/EN25Q32B.bin, application V1.0.9 of 2013-04-02)
+    ("AliApp_URZ0083Q", "cabletech_urz0083q.bin", "Cabletech URZ0083Q"),
+)
+
+
+def _write_manifest(path: Path, package, version: str, **extra) -> dict:
+    manifest = dict(package.manifest)
+    manifest.update({"application_version": version, "banner": BANNER, "uart": "115200 8E1", **extra,
+                     "commands": COMMANDS.get(version, {})})
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
+                    newline="\r\n")                  # (CRLF, as the v1-v3 manifests)
+    return manifest
+
+
+def board_release(version: str, application: bytes, name: str, base: str, board: str, out_dir: Path) -> dict:
+    """A board with its own bootloader: its whole flash image (.bin, and the same bytes as the .abs USB
+    upgrade file), the main code chunk for tools/aliapp_uart.py (which knows that loader too) and the
+    manifest."""
+    package = aliapp_image.package_image((ROOT / "base" / base).read_bytes(), application)
+    (out_dir / f"{name}.bin").write_bytes(package.flash)
+    (out_dir / f"{name}.abs").write_bytes(package.flash)
+    (out_dir / f"{name}.maincode.bin").write_bytes(package.payload)
+    return _write_manifest(out_dir / f"{name}.json", package, version, board=board, base=f"base/{base}")
+
+
 def release(version: str, app_path: Path, readme: Path, out_dir: Path = BIN) -> dict:
+    """{file name stem: manifest} of the release files written into out_dir."""
     original = (ROOT / "base" / "dump_maciej.bin").read_bytes()
     application = app_path.read_bytes()
     package = aliapp_image.package_image(original, application)
@@ -405,11 +439,7 @@ def release(version: str, app_path: Path, readme: Path, out_dir: Path = BIN) -> 
     # whole flash image named *.abs (maciej_333, elektroda.pl topic4188056, post #45: v2 flashed this way)
     (out_dir / f"{name}.abs").write_bytes(package.flash)
     (out_dir / f"{name}.maincode.bin").write_bytes(package.payload)
-    manifest = dict(package.manifest)
-    manifest.update({"application_version": version, "banner": BANNER, "uart": "115200 8E1",
-                     "commands": COMMANDS.get(version, {})})
-    (out_dir / f"{name}.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
-                                         newline="\r\n")   # (CRLF, as the v1-v3 manifests)
+    manifests = {name: _write_manifest(out_dir / f"{name}.json", package, version)}
     readme_bytes = readme.read_bytes()
     readme_bytes.decode("ascii")                     # the ZIP's instructions are plain ASCII
     members = [("aliapp_uart.py", (ROOT / "tools" / "aliapp_uart.py").read_bytes()),
@@ -421,7 +451,10 @@ def release(version: str, app_path: Path, readme: Path, out_dir: Path = BIN) -> 
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             bundle.writestr(info, data)
-    return manifest
+    if version not in ("v1", "v2", "v3"):
+        for other, base, board in OTHER_BOARDS:
+            manifests[other] = board_release(version, application, other, base, board, out_dir)
+    return manifests
 
 
 def main():
@@ -432,12 +465,17 @@ def main():
                         help="the ZIP's README_UART.txt (ASCII; default docs/README_UART.txt)")
     parser.add_argument("--out-dir", type=Path, default=BIN)
     args = parser.parse_args()
-    manifest = release(args.version, args.app, args.readme, args.out_dir)
-    print(f"{stem(args.version)}: application {manifest['application_size']} bytes, "
-          f"payload {manifest['payload_size']} bytes at 0x{manifest['flash_offset']:x}, "
-          f"flash SHA-256 {manifest['flash_sha256']}")
+    manifests = release(args.version, args.app, args.readme, args.out_dir)
+    for name, manifest in manifests.items():
+        print(f"{name}: application {manifest['application_size']} bytes, "
+              f"payload {manifest['payload_size']} bytes at 0x{manifest['flash_offset']:x} "
+              f"({manifest['layout']} layout), flash SHA-256 {manifest['flash_sha256']}")
     print(f"  in {args.out_dir}: {stem(args.version)}.bin (programmer), .abs (USB upgrade), "
           f".maincode.bin (UART), .json, {zip_name(args.version)}")
+    others = [name for name in manifests if name != stem(args.version)]
+    if others:
+        print(f"  and for the boards with their own bootloader: "
+              f"{', '.join(f'{n}.bin / .abs / .maincode.bin / .json' for n in others)}")
 
 
 if __name__ == "__main__":

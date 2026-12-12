@@ -722,6 +722,7 @@ static void load_ext_stylesheet(struct browser_state *bs, struct layout_state *l
     creq.url = css_url;
     creq.referer = bs->cur_url;
     creq.accept = "text/css,*/*;q=0.1";
+    creq.dest = "style";
     creq.max_bytes = 960 * 1024;
     creq.check_cert = bs->check_cert;
     if (!web_fetch(&creq, &cresp) || cresp.status < 200 || cresp.status >= 400 || !cresp.data)
@@ -818,6 +819,7 @@ static void load_ext_stylesheet(struct browser_state *bs, struct layout_state *l
         ireq.url = bs->css_imp_urls[m];
         ireq.referer = base;
         ireq.accept = "text/css,*/*;q=0.1";
+        ireq.dest = "style";
         ireq.max_bytes = 512 * 1024;
         ireq.check_cert = bs->check_cert;
         if (web_fetch(&ireq, &iresp) && iresp.status >= 200 && iresp.status < 400 && iresp.data)
@@ -1111,7 +1113,7 @@ static void load_page(struct browser_state *bs, const char *target_url,
                 show_loading_stage(bs, "Loading JS", s_url);
                 struct web_request jreq; struct web_response jresp;
                 u8 *p = (u8 *)&jreq; for (u32 k = 0; k < sizeof(jreq); k++) p[k] = 0;
-                jreq.url = s_url; jreq.referer = bs->cur_url;
+                jreq.url = s_url; jreq.referer = bs->cur_url; jreq.dest = "script";
                 jreq.max_bytes = 96 * 1024; jreq.check_cert = bs->check_cert;
                 if (web_fetch(&jreq, &jresp) && jresp.status >= 200 && jresp.status < 400 && jresp.data && jresp.len <= 90 * 1024) {
                     js_eval_script_node(vm, sn, (const char *)jresp.data, jresp.len);
@@ -1192,6 +1194,7 @@ static void load_page(struct browser_state *bs, const char *target_url,
             u8 *p = (u8 *)&ireq; for (u32 k = 0; k < sizeof(ireq); k++) p[k] = 0;
             ireq.url = iurl; ireq.referer = bs->cur_url;
             ireq.accept = "image/png,image/jpeg,image/svg+xml,image/gif,image/*;q=0.8";
+            ireq.dest = "image";
             ireq.max_bytes = 1024 * 1024;
             ireq.check_cert = bs->check_cert;
             if (web_fetch(&ireq, &iresp) && iresp.status >= 200 && iresp.status < 400 && iresp.data && iresp.len > 16) {

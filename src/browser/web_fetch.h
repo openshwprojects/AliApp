@@ -10,6 +10,12 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef signed int s32;
 
+/* What the browser says it is: in every request's User-Agent header and in
+   JavaScript's navigator.userAgent -- desktop Firefox (140 ESR, on Linux), so
+   that sites send the pages they send Firefox, not a fallback for an unknown
+   browser */
+#define WEB_USER_AGENT   "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
 #define WEB_URL_MAX      1024
 #define WEB_TYPE_MAX     96
 #define WEB_CHARSET_MAX  32
@@ -26,6 +32,8 @@ struct web_request {
     const char *method;         /* "GET" (0 defaults to GET) or "POST" */
     const char *referer;        /* optional Referer URL */
     const char *accept;         /* optional Accept header override */
+    const char *dest;           /* Sec-Fetch-Dest: 0 = "document" (a page: navigation headers), or "style",
+                                   "script", "image" (no-cors) or "empty" (fetch() / XHR: cors) */
     const char *content_type;   /* for POST: e.g. "application/x-www-form-urlencoded" */
     const u8   *body;           /* optional POST payload */
     u32         body_len;

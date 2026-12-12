@@ -17,8 +17,10 @@ https://github.com/openshwprojects/AliApp/releases/latest (one file directly, e.
 https://github.com/openshwprojects/AliApp/releases/latest/download/AliApp_M3801.abs). A local build writes
 the same files into `bin/` (git-ignored).
 
-Only for M3801 / S3811 boards with this 4 MiB flash layout (the Opticum HD N2's, `base/dump_maciej.bin`).
-Other ALi chips (M3501, M3602, ...) need images of their own.
+Only for M3801 / S3811 boxes, in two 4 MiB flash layouts, each with its own bootloader:
+`AliApp_M3801.*` in the Opticum HD N2's (`base/dump_maciej.bin`: main code at `0x50000`, LZMA) and
+`AliApp_URZ0083Q.*` in the Cabletech URZ0083Q's (`base/cabletech_urz0083q.bin`, the vic.wang loader: main
+code at `0x20000`, LZO). Other ALi chips (M3501, M3602, ...) need images of their own.
 
 | File | What it is | How it gets onto the box |
 | --- | --- | --- |
@@ -27,6 +29,19 @@ Other ALi chips (M3501, M3602, ...) need images of their own.
 | `AliApp_M3801.maincode.bin` | only the main code chunk (at `0x50000`) | the box's UART bootloader: `tools/aliapp_uart.py` |
 | `AliApp_M3801_uart.zip` | the UART kit: updater, payload, `README_UART.txt` | as above, on a PC without this repository |
 | `AliApp_M3801.json` | manifest: sizes, addresses, SHA-256, commands | -- |
+| `AliApp_URZ0083Q.abs` | the Cabletech URZ0083Q's whole flash image: its own bootloader, HDCP key chunk and databases, the demo as its main code | USB stick, the box's original firmware upgrade menu |
+| `AliApp_URZ0083Q.bin` | the same bytes | an external SPI flash programmer |
+| `AliApp_URZ0083Q.maincode.bin` | only its main code chunk (at `0x20000`) | the box's UART bootloader: `tools/aliapp_uart.py` |
+| `AliApp_URZ0083Q.json` | its manifest | -- |
+
+`tools/aliapp_uart.py` knows both bootloaders by their bytes and writes only the main code chunk the
+payload's header names (the Opticum's at `0x50000`, the URZ0083Q's at `0x20000`). To keep a box's own
+databases in a whole image, pack into its own dump instead (any image of either layout):
+`python tools/aliapp_image.py pack --dump my_dump.bin --app build/v4/app.bin --output my_aliapp.bin`.
+
+On the URZ0083Q the demo drives its TM1628 front panel (digits; UP / DOWN / POWER, POWER = standby: the
+picture off and on) and replays the display set-up recorded from its own firmware at 720p@50, with that
+firmware's SCART (CVBS) TV encoder set-up.
 
 The v2 and v3 releases (the small first application, `app.c`) and the v4 from before the split stay in
 AliSimulator's `firmware/maciej_app/bin/` under their first names (`elektroda_ali_m3801_maciej_vN.*`,
@@ -38,14 +53,20 @@ The box's original application takes a whole flash image as its firmware upgrade
 that renaming the image to `*.abs` and copying it onto a FAT32 USB stick is enough, and flashed v2 that way
 (elektroda.pl topic 4188056, post #45, 2026-11-28; he put v4 on with a programmer afterwards).
 
-1. Copy `AliApp_M3801.abs` to a FAT32 USB stick.
+1. Copy the box's `.abs` to a FAT32 USB stick (MBR partition), into its root folder.
 2. On the box, still running its original firmware, start the software upgrade from USB and pick the file.
+   On the Cabletech URZ0083Q: MENU > Narzędzia > Aktualizacja oprogramowania przez USB, mode AllCode,
+   the file (the item stays grey until the stick is mounted).
 3. Leave the box powered until it restarts.
 
-The `.abs` rewrites the whole flash: bootloader, HDCP key chunk and settings become the Opticum HD N2's
-from `base/dump_maciej.bin`, the main code becomes the demo. Not tried here through USB, and not with v4
-by anyone yet. Once the demo runs, the original menu is gone: later updates go through the UART
-(`tools/aliapp_uart.py`), the network (`tools/aliapp_netload.py`, the demo's port 6464) or a programmer.
+`AliApp_M3801.abs` rewrites the whole flash: bootloader, HDCP key chunk and settings become the Opticum
+HD N2's from `base/dump_maciej.bin`, the main code becomes the demo. Not tried here through USB, and not
+with v4 by anyone yet. `AliApp_URZ0083Q.abs` keeps the URZ0083Q's own bootloader and HDCP key chunk (the
+same bytes the box has; its databases are those of `base/cabletech_urz0083q.bin`). The URZ0083Q's
+original application drives HDMI at 1080i, which some PC monitors refuse; the demo puts out 720p.
+Once the demo runs, the original menu is gone: later updates go through the UART
+(`tools/aliapp_uart.py` with the box's `.maincode.bin`), the network (`tools/aliapp_netload.py`, the
+demo's port 6464: into RAM only) or a programmer.
 
 ## Build locally
 
@@ -93,11 +114,13 @@ is on the include path, so a file includes any header by its name alone.
 | `examples/` | `app.c`: the small v1-v3 application (`python build.py --version v3`) |
 | `third_party/bearssl/` | BearSSL 0.6 for TLS (MIT, its `LICENSE.txt`) |
 
-- `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image the demo is packed into
+- `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image `AliApp_M3801.*` is packed into;
+  `base/cabletech_urz0083q.bin`: a Cabletech URZ0083Q's flash (AliSimulator's
+  `dumps/CABLETECH URZ0083Q/Cabletech URZ0083Q/EN25Q32B.bin`), the image of `AliApp_URZ0083Q.*`
 - `docs/`: `demo.md` (the description), `README_UART.txt` (the UART kit's instructions)
 - `bin/`: a local release's files (git-ignored)
-- `tools/`: `aliapp_release.py` (packaging), `aliapp_image.py` (the flash chunk format),
-  `aliapp_uart.py` (UART updater), `aliapp_netload.py`, `tls_anchors.py`, `gen_web_font.py`,
+- `tools/`: `aliapp_release.py` (packaging), `aliapp_image.py` (the flash chunk format, both layouts),
+  `lzo1x.py` (the vic.wang loaders' LZO1X main code), `aliapp_uart.py` (UART updater), `aliapp_netload.py`, `tls_anchors.py`, `gen_web_font.py`,
   `cps_pack.py`, `s16_pack.py`
 - `hosttest/`: the players' PC test kit and box tools (git-ignored)
 

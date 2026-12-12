@@ -73,7 +73,17 @@ masked, everything polled) for the same bootloader. It prints the same banner an
   says so on the UART and reads them as two buttons, UP (GPIO 31) and DOWN
   (GPIO 9): `[panel] button UP (GPIO 31) pressed` / `released` (two reads
   100 ms apart must agree), the front panel box shows them, `keys` gives
-  their state and `panel` text is refused.
+  their state and `panel` text is refused. The Cabletech URZ0083Q is told
+  by its flash before any pin is touched (its main code chunk header names
+  it, `URZ0083Q` at 0xBFC20020): a TM1628 on CLK / DIO / STB = GPIO 31 / 9 /
+  11, digits in display RAM 0, 2, 4, 6 with the board's own segment wiring
+  and the indicator LEDs as its firmware sets them; its keys UP, DOWN and
+  POWER (key byte 4: KS9/K2, KS9/K1, KS10/K1) are read like the Comsat's
+  buttons, and POWER is standby: the picture off, `oFF ` and the standby
+  LED on the panel, POWER again brings it back (the demo itself goes on).
+  Its display set-up is its own (`video init urz0083q`, recorded at 720p@50
+  -- its firmware's setting was 1080p@50 -- with its SCART's CVBS TV encoder
+  set-up), and GPIO 10 is driven high as its firmware does.
 - **Remote control**: the M6303 IR receiver set up as the SDK's driver does
   and read by polling; every NEC frame is printed with its 32-bit code (as
   the SDK's decoder shifts it in), the four bytes and the button name from

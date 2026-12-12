@@ -1,9 +1,12 @@
-"""Classic ALi UART updater used by dump_maciej.bin (Opticum HD N2).
+"""Classic ALi UART updater used by dump_maciej.bin (Opticum HD N2) and the
+Cabletech URZ0083Q's bootloader.
 
 The serial settings are 115200 8E1. The protocol is ASCII commands with echo,
 1024-byte data blocks and
 CRC-32/MPEG-2 in big-endian order. This client deliberately only writes the
-maincode chunk at 0x50000..0x28ffff, preserving the original recovery loader.
+maincode chunk -- at 0x50000..0x28ffff on the Opticum, 0x20000..0x31ffff on the
+URZ0083Q (PROFILES; the payload's chunk header tells which) -- preserving the
+original recovery loader, and only through a loader whose bytes it knows.
 See refs/BootLoader/SRC/lib/libapplet/libbootupg3/lib_ashcmd.c, *_old handlers.
 
 Transports implement write(bytes) and read(size, timeout_seconds). No hardware
@@ -26,6 +29,26 @@ BLOCK_SIZE = 1024
 # Excludes the HDCP-key chunk at 0x4fe00, which can differ between units.
 LOADER_SIZE = 0x4FE00
 LOADER_SHA256 = "6e1489a037dfe702a775912ee8eaabc14030b8f3cd65397792b3f217f6f29fa4"
+
+# The loaders this client writes through: (main code offset, its chunk's span, the loader's size before
+# the HDCP-key chunk, that loader's SHA-256).  The URZ0083Q's is the vic.wang build (dumps of two boxes,
+# 2013-04 and 2013-10 firmware, carry the same bytes).
+PROFILES = {
+    "opticum": (MAIN_OFFSET, MAIN_SPAN, LOADER_SIZE, LOADER_SHA256),
+    "urz0083q": (0x20000, 0x300000, 0x1FE00,
+                 "70a437fff81901de1ff66b4b6471cb86b83ace158fb5ac3c671ecff8ebbfea3a"),
+}
+
+
+def profile_of(payload: bytes) -> str:
+    """The profile whose main code chunk span the payload's header carries."""
+    if len(payload) < 16:
+        raise ValueError("expected a maincode chunk payload")
+    span = struct.unpack_from(">I", payload, 8)[0]
+    for name, (_offset, main_span, _size, _sha) in PROFILES.items():
+        if span == main_span:
+            return name
+    raise ValueError(f"maincode chunk span 0x{span:x} matches no supported loader")
 
 
 def _crc_table() -> tuple[int, ...]:
@@ -58,20 +81,21 @@ class ProtocolError(RuntimeError):
     """Unexpected reply, CRC mismatch, or unsafe update request."""
 
 
-def validate_maincode(payload: bytes, offset: int = MAIN_OFFSET) -> int:
+def validate_maincode(payload: bytes, offset: int | None = None) -> int:
     """Validate the chunk and the *effective* burn range; return chunk span.
 
     The loader advances its staging pointer by header.offset, not by the number
     of transferred bytes. A corrupt header could otherwise erase the loader or
     adjacent settings even when the UART transfer itself is short.
     """
-    if offset != MAIN_OFFSET:
-        raise ValueError(f"only maincode offset 0x{MAIN_OFFSET:x} is writable")
-    if not 128 <= len(payload) <= MAIN_SPAN:
+    main_offset, main_span, _size, _sha = PROFILES[profile_of(payload)]
+    if offset is not None and offset != main_offset:
+        raise ValueError(f"only maincode offset 0x{main_offset:x} is writable for this payload")
+    if not 128 <= len(payload) <= main_span:
         raise ValueError("expected a maincode chunk payload, not a full flash image")
     chunk_id, length, span, expected_crc = struct.unpack_from(">4I", payload)
-    if chunk_id != MAIN_ID or span != MAIN_SPAN:
-        raise ValueError("maincode chunk ID/span does not match dump_maciej.bin")
+    if chunk_id != MAIN_ID or span != main_span:
+        raise ValueError("maincode chunk ID/span does not match a supported layout")
     if length < 112 or length + 16 > len(payload):
         raise ValueError("payload does not contain the complete maincode chunk")
     actual_crc = crc32_mpeg2(payload[16:16 + length])
@@ -80,14 +104,15 @@ def validate_maincode(payload: bytes, offset: int = MAIN_OFFSET) -> int:
     return span
 
 
-def validate_target_flash(data: bytes) -> None:
+def validate_target_flash(data: bytes, profile: str = "opticum") -> None:
     """Require the exact loader studied here before using its write protocol."""
+    main_offset, main_span, loader_size, loader_sha = PROFILES[profile]
     if len(data) != FLASH_SIZE:
         raise ValueError("target flash must be exactly 4 MiB")
-    if hashlib.sha256(data[:LOADER_SIZE]).hexdigest() != LOADER_SHA256:
-        raise ValueError("target bootloader differs from dump_maciej.bin; refusing to flash")
-    chunk_id, _, span = struct.unpack_from(">3I", data, MAIN_OFFSET)
-    if chunk_id != MAIN_ID or span != MAIN_SPAN:
+    if hashlib.sha256(data[:loader_size]).hexdigest() != loader_sha:
+        raise ValueError(f"target bootloader is not the {profile} one this payload is for; refusing to flash")
+    chunk_id, _, span = struct.unpack_from(">3I", data, main_offset)
+    if chunk_id != MAIN_ID or span != main_span:
         raise ValueError("target maincode partition does not match the supported layout")
 
 
@@ -194,8 +219,9 @@ class BootloaderClient:
         return data
 
     def address(self, offset: int = MAIN_OFFSET) -> None:
-        if offset != MAIN_OFFSET:
-            raise ValueError(f"only maincode offset 0x{MAIN_OFFSET:x} is writable")
+        if offset not in {p[0] for p in PROFILES.values()}:
+            raise ValueError(f"only the maincode offsets {', '.join(f'0x{p[0]:x}' for p in PROFILES.values())} "
+                             f"are writable")
         self._address = None
         self._staged = None
         # Firmware ali_atoi is decimal-only: '0x50000' would mean ZERO.
@@ -325,11 +351,14 @@ def main() -> None:
     flash_parser.add_argument("--stay", action="store_true", help="remain in bootloader after verification")
     args = parser.parse_args()
     payload = None
+    profile = "opticum"
     if args.action == "flash":
         payload = args.payload.read_bytes()
         validate_maincode(payload)
+        profile = profile_of(payload)
         if args.backup.exists():
             parser.error("backup path already exists; choose a new path to preserve it")
+    main_offset = PROFILES[profile][0]
     if args.action == "dump" and args.output.exists():
         parser.error("output already exists; choose a new path")
     transport = SerialTransport(args.port, args.baud)
@@ -349,16 +378,17 @@ def main() -> None:
         elif args.action == "flash":
             print("Reading the backup and checking loader identity (about 7 minutes at 115200 8E1)...", flush=True)
             before = client.dump()
-            validate_target_flash(before)
+            validate_target_flash(before, profile)
             with args.backup.open("xb") as backup:
                 backup.write(before)
-            print(f"Backup saved to {args.backup}; transferring and burning maincode...", flush=True)
-            for line in client.flash(MAIN_OFFSET, payload):
+            print(f"Backup saved to {args.backup}; transferring and burning maincode ({profile} loader, "
+                  f"0x{main_offset:x})...", flush=True)
+            for line in client.flash(main_offset, payload):
                 print(line)
             print("Reading all 4 MiB back for verification (about 7 minutes at 115200 8E1)...", flush=True)
             after = client.dump()
             expected = bytearray(before)
-            expected[MAIN_OFFSET:MAIN_OFFSET + len(payload)] = payload
+            expected[main_offset:main_offset + len(payload)] = payload
             if after != expected:
                 raise ProtocolError("readback differs from expected flash; device left in bootloader")
             print("Full flash readback verified; loader and settings unchanged.")
