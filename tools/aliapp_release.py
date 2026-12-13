@@ -47,13 +47,16 @@ COMMANDS = {
         "browser": "[options] [url | path | search]: interactive 1280x720 web browser on the TV (HTTP/1.1 + HTTPS "
                    "TLS 1.2 with BearSSL + optional --proxy TLS 1.3 gateway, HTML5, CSS3 flexbox/tables/variables, "
                    "Polish/Latin typography, inline images, ES6 JavaScript + DOM events + fetch + 2D Canvas, Reader "
-                   "Mode, bookmarks, DevTools JS console; driven by USB mouse, USB keyboard, UART/Telnet or IR remote)",
+                   "Mode, bookmarks, DevTools JS console; driven by USB mouse, USB keyboard, UART/Telnet or IR remote; "
+                   "a <video> or a link to an .mp4 plays on 'play'; youtube.com / youtu.be go to an Invidious server)",
         "www": "the same as browser",
+        "yt": "[-i server] [search words | -v video-id | url]: YouTube in the browser through an Invidious server "
+              "(plain HTML pages); a video plays on 'play' (H.264 360p, its AAC sound in mono)",
         "ntp": "[server]: the clock set over the network (pool.ntp.org; also by itself after DHCP)",
         "date": "the date and time: UTC and Polish (CET / CEST)",
         "netstat": "TCP: the ports listened on (21 FTP server, 23 telnet console, 80 web page, 445 SMB file server "
                    "-- Windows' \\\\box\\4 --, 6464 netload), connections, counters, the FTP and SMB servers' "
-                   "clients, the web page's address, SSDP",
+                   "clients, the web page's address, SSDP; netstat window [bytes]: the TCP receive window's most",
         "loop": "the main loop since the last look: passes, the slowest, which part took the time",
         "info": "chip, clock, memory layout, uptime", "uptime": "time since start",
         "echo": "prints its arguments", "md": "dump memory", "mr": "read a 32-bit word",

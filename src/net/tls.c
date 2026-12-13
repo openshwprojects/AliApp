@@ -23,7 +23,7 @@
 #include "bearssl.h"
 
 #define ANCHORS_MAX     160
-#define IDLE_MS         8000
+#define IDLE_MS         8000            /* (the default; tls_set_idle) */
 
 /* ---- what BearSSL needs of a C library (the demo has no libc; disk.c has memcpy, memset, memmove) ---- */
 int memcmp(const void *a, const void *b, size_t n)
@@ -71,7 +71,7 @@ struct dedup {
 };
 
 #define TLS_ARENA_MAGIC  0x544C5331u
-#define TLS_ARENA_OFFSET 0x00080000u
+#define TLS_ARENA_OFFSET BROWSER_TLS_OFFSET     /* (browser.h: its 256 KB of the browser's state area) */
 struct tls_arena {
     u32 magic;
     u16 sess_tick;
@@ -82,7 +82,7 @@ struct tls_arena {
     struct dedup dd;
     u8 iobuf[BR_SSL_BUFSIZE_BIDI];
 };
-typedef char check_tls_arena_fits[(TLS_ARENA_OFFSET + sizeof(struct tls_arena) <= BROWSER_STATE_SIZE) ? 1 : -1];
+typedef char check_tls_arena_fits[(sizeof(struct tls_arena) <= BROWSER_TLS_SIZE) ? 1 : -1];
 
 #define ta         (*(struct tls_arena *)KSEG0(BROWSER_STATE_PHYS + TLS_ARENA_OFFSET))
 #define anchors    (ta.anchors)
@@ -324,10 +324,22 @@ static br_sslio_context ioc;
 static int conn = -1, peer_closed, quiet_mode;
 static const char *io_why;
 static u64 io_last;
+static u32 idle_ms = IDLE_MS;           /* a read gives up after this long without data */
+static char idle_why[64];
+
+void tls_set_idle(u32 ms)
+{
+    idle_ms = ms ? ms : IDLE_MS;
+}
 
 void tls_set_poll(int (*fn)(void))
 {
     user_poll = fn;
+}
+
+int (*tls_get_poll(void))(void)
+{
+    return user_poll;
 }
 
 int tls_last_error(void)
@@ -431,8 +443,10 @@ static int low_read(void *ctx, unsigned char *buf, size_t len)
             io_why = "the server closed the connection";
             return -1;
         }
-        if (now_ms() - io_last > IDLE_MS) {
-            io_why = "no data from server for 8 s (blocked or timed out)";
+        if (now_ms() - io_last > idle_ms) {
+            usnprintf(idle_why, sizeof(idle_why), "no data from server for %u s (blocked or timed out)",
+                      idle_ms / 1000u);
+            io_why = idle_why;
             return -1;
         }
         if (stop_asked())
@@ -557,6 +571,7 @@ int tls_begin_quiet(int c, const char *host, int check, int quiet)
     peer_closed = 0;
     quiet_mode = quiet;
     io_why = 0;
+    idle_ms = IDLE_MS;                  /* (each connection starts with the default: its user may set another) */
     io_last = now_ms();
     int n = anchors_load();
     br_ssl_client_init_full(&cc, &xc, anchors, (size_t)n);
@@ -625,6 +640,65 @@ int tls_read(u8 *buf, int max)
     if (e == BR_ERR_OK || (e == BR_ERR_IO && peer_closed))
         return 0;
     return -1;
+}
+
+/* tls_read without waiting: the engine fed what TCP has already received, decrypted bytes given when a whole
+   record is in (a video player must not stop for the rest of a 16 KB record): bytes, 0 the end, -1 (tls_why),
+   -2 none yet */
+int tls_read_nowait(u8 *buf, int max)
+{
+    br_ssl_engine_context *eng = &cc.eng;
+    for (int pass = 0; pass < 64; pass++) {
+        unsigned st = br_ssl_engine_current_state(eng);
+        if (st & BR_SSL_CLOSED)
+            return br_ssl_engine_last_error(eng) == BR_ERR_OK ? 0 : -1;
+        size_t len;
+        if (st & BR_SSL_RECVAPP) {
+            unsigned char *p = br_ssl_engine_recvapp_buf(eng, &len);
+            if (len > (size_t)max)
+                len = (size_t)max;
+            for (size_t i = 0; i < len; i++)
+                buf[i] = p[i];
+            br_ssl_engine_recvapp_ack(eng, len);
+            return (int)len;
+        }
+        if (st & BR_SSL_SENDREC) {      /* (an alert, a renegotiation's answer: out first) */
+            unsigned char *p = br_ssl_engine_sendrec_buf(eng, &len);
+            int w = tcp_send(conn, p, (int)len);
+            if (w > 0) {
+                tcp_push(conn);
+                br_ssl_engine_sendrec_ack(eng, (size_t)w);
+                continue;
+            }
+            if (tcp_status(conn) != TCP_OPEN) {
+                io_why = tcp_status(conn) == TCP_FAILED ? tcp_why(conn) : "the server closed the connection";
+                return -1;
+            }
+            return -2;
+        }
+        if (st & BR_SSL_RECVREC) {
+            unsigned char *p = br_ssl_engine_recvrec_buf(eng, &len);
+            int k = tcp_recv(conn, p, (int)len);
+            if (k > 0) {
+                io_last = now_ms();
+                tls_stir((u32)k);
+                br_ssl_engine_recvrec_ack(eng, (size_t)k);
+                continue;
+            }
+            int ts = tcp_status(conn);
+            if (ts == TCP_FAILED) {
+                io_why = tcp_why(conn);
+                return -1;
+            }
+            if (ts != TCP_OPEN && !tcp_unread(conn)) {
+                peer_closed = 1;        /* (closed without close_notify: many servers end so) */
+                return 0;
+            }
+            return -2;
+        }
+        return -2;
+    }
+    return -2;
 }
 
 const char *tls_why(void)

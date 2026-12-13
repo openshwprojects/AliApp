@@ -23,16 +23,24 @@ typedef unsigned long long u64;
 #define WF_DNS_CACHE    12
 #define WF_REDIRECTS    8
 #define WF_IDLE_MS      8000
+/* a page (not its images, scripts, styles): its server may take longer to start answering -- Firefox waits
+   minutes; elektroda.pl's Akamai sometimes took longer than 8 s, and the page failed */
+#define WF_DOC_IDLE_MS  20000
 #define WF_CONN_MS      8000
 #define WF_RAW_CAP      0x003E0000u     /* ~3.875 MB raw HTTP body */
 #define WF_DEC_CAP      0x003E0000u     /* ~3.875 MB decompressed body */
 
+/* A cookie whose name or value does not fit is not kept at all: sent back cut short it would be another
+   value -- Akamai's bot cookies (_abck ~400 characters, ak_bmsc, bm_sz) came back truncated from the old
+   160-character slots, and elektroda.pl's server hung up on the request that carried them.  Session tokens
+   (a login's) are often this long too. */
+#define WF_COOKIE_VALUE_MAX 1024
 struct wf_cookie {
     u8   used;
     char domain[64];
     char path[64];
     char name[48];
-    char value[160];
+    char value[WF_COOKIE_VALUE_MAX];
 };
 
 struct wf_dns_entry {
@@ -54,6 +62,11 @@ struct wf_work {
     char proxy_host[64];
     u16  proxy_port;
     int  proxy_mode;
+    u8  *cache_mem;                         /* the session cache (web_fetch_set_cache): its memory, 0 none */
+    u32  cache_size;
+    u32  cache_hits;
+    int  cache_ready;                       /* emptied once since the start (RAM keeps an earlier run's) */
+    char video_site[64];                    /* the Invidious server ("": WEB_VIDEO_SITE_DEFAULT) */
 
     int (*poll_fn)(void);
     int (*decode_poll_fn)(void);
@@ -64,11 +77,14 @@ struct wf_work {
 
     char head[WF_HEAD_MAX];
     char req[WF_REQ_MAX];
+    char cookie_hdr[4096];                  /* the Cookie header being built (whole cookies only) */
     char loc[WEB_URL_MAX];
     char cur_url[WEB_URL_MAX];
     char eff_url[WEB_URL_MAX];
     u8   io[WF_IO_CHUNK];
 };
+/* (the state ends where the raw body buffer starts: WGET_PHYS + 0x20000, wf_raw_buf) */
+typedef char wf_work_fits[(sizeof(struct wf_work) <= 0x00020000u) ? 1 : -1];
 
 #ifndef WEB_HOST
 static int wf_boot_ready;
@@ -281,6 +297,214 @@ void web_fetch_get_proxy(char *host, int host_cap, u16 *port, int *mode)
         *mode = w->proxy_mode;
 }
 
+void web_video_site_set(const char *host)
+{
+    wf_copy(wf_state()->video_site, host ? host : "", sizeof(wf_state()->video_site));
+}
+
+const char *web_video_site(void)
+{
+    struct wf_work *w = wf_state();
+    return w->video_site[0] ? w->video_site : WEB_VIDEO_SITE_DEFAULT;
+}
+
+/* is `host` the Invidious server or one of its subdomains (its video proxy: "eu-de1.companion.<server>")? */
+static int is_video_site_host(const char *host)
+{
+    const char *site = web_video_site();
+    int hl = wf_len(host), sl = wf_len(site);
+    if (hl < sl)
+        return 0;
+    for (int i = 0; i < sl; i++)
+        if (wf_lo((u8)host[hl - sl + i]) != wf_lo((u8)site[i]))
+            return 0;
+    return hl == sl || host[hl - sl - 1] == '.';
+}
+
+int web_youtube_rewrite(const char *url, char *out, int cap)
+{
+    const char *p;
+    if (wf_starts_ci(url, "https://"))
+        p = url + 8;
+    else if (wf_starts_ci(url, "http://"))
+        p = url + 7;
+    else
+        return 0;
+    char host[64];
+    int n = 0;
+    while (*p && *p != '/' && *p != '?' && *p != '#' && *p != ':') {
+        if (n < (int)sizeof(host) - 1)
+            host[n++] = (char)wf_lo((u8)*p);
+        p++;
+    }
+    host[n] = 0;
+    while (*p && *p != '/' && *p != '?' && *p != '#')      /* (a port) */
+        p++;
+    const char *h = host;
+    if (wf_starts_ci(h, "www."))
+        h += 4;
+    else if (wf_starts_ci(h, "m."))
+        h += 2;
+    int is_short = wf_eq_ci(h, "youtu.be");
+    if (!is_short && !wf_eq_ci(h, "youtube.com") && !wf_eq_ci(h, "youtube-nocookie.com") &&
+        !wf_eq_ci(h, "music.youtube.com"))
+        return 0;
+    int at = wf_append(out, 0, cap, "https://");
+    at = wf_append(out, at, cap, web_video_site());
+    if (is_short) {                         /* youtu.be/<id>[?si=...]: the watch page */
+        if (*p == '/')
+            p++;
+        at = wf_append(out, at, cap, "/watch?v=");
+        while (*p && *p != '?' && *p != '#' && *p != '/' && at < cap - 1)
+            out[at++] = *p++;
+        out[at] = 0;
+        return at < cap - 1;
+    }
+    /* the same path on the Invidious server: it has /watch, /results, /shorts, /embed, /channel, /@name,
+       /playlist */
+    at = wf_append(out, at, cap, *p ? p : "/");
+    return at < cap - 1;
+}
+
+/* ---- the session cache: a page's styles, scripts and images, kept in the memory the browser gives ---- */
+static void wf_copy_bytes(u8 * restrict dst, const u8 * restrict src, u32 n);
+static u32 wf_fnv(const u8 *p, u32 n)
+{
+    u32 h = 2166136261u;
+    while (n--)
+        h = (h ^ *p++) * 16777619u;
+    return h;
+}
+#define WF_CACHE_ENTRIES  96
+#define WF_CACHE_ITEM_MAX (512u * 1024u)
+#define WF_CACHE_MS       (10u * 60u * 1000u)
+struct wf_cache_entry {
+    u32 hash, hash2, url_len;           /* the URL's (two hashes and its length) */
+    u32 off, len;                       /* the body in the data area */
+    u32 sum;                            /* its FNV-1a: checked before use -- the memory is the game players'
+                                           picture buffers too (hw.h's PICTURE_PHYS) */
+    u64 stamp;                          /* when it was kept (now_ms) */
+    u8  valid, tls, checked;
+    char type[WEB_TYPE_MAX];
+    char charset[WEB_CHARSET_MAX];
+};
+struct wf_cache_head {
+    u32 magic;
+    u32 wp;                             /* the data area's next free byte (a ring: the oldest go when it wraps) */
+    struct wf_cache_entry e[WF_CACHE_ENTRIES];
+};
+#define WF_CACHE_MAGIC (0x57434831u ^ (u32)sizeof(struct wf_cache_head))
+
+void web_fetch_set_cache(void *mem, u32 size)
+{
+    struct wf_work *w = wf_state();
+    w->cache_mem = (u8 *)mem;
+    w->cache_size = mem && size > sizeof(struct wf_cache_head) + 65536u ? size : 0;
+    if (!w->cache_size) {
+        w->cache_mem = 0;
+        return;
+    }
+    struct wf_cache_head *h = (struct wf_cache_head *)mem;
+    if (!w->cache_ready || h->magic != WF_CACHE_MAGIC || h->wp > size) {    /* (the first since the start: what
+                                                                               RAM kept from before is not used) */
+        u8 *z = (u8 *)h;
+        for (u32 i = 0; i < sizeof(*h); i++)
+            z[i] = 0;
+        h->magic = WF_CACHE_MAGIC;
+        w->cache_ready = 1;
+    }
+}
+
+u32 web_fetch_cache_hits(void)
+{
+    return wf_state()->cache_hits;
+}
+
+/* a request the cache answers or keeps: GET of a style, a script or an image over http(s) */
+static int wf_cacheable(const struct web_request *req, const char *url)
+{
+    if (req->method && !wf_eq_ci(req->method, "GET"))
+        return 0;
+    if (!req->dest || !(wf_eq_ci(req->dest, "style") || wf_eq_ci(req->dest, "script") || wf_eq_ci(req->dest, "image")))
+        return 0;
+    return wf_starts_ci(url, "http://") || wf_starts_ci(url, "https://");
+}
+
+static void wf_url_hashes(const char *url, u32 *h1, u32 *h2, u32 *n)
+{
+    u32 a = 2166136261u, b = 5381u, k = 0;
+    for (; url[k]; k++) {
+        a = (a ^ (u8)url[k]) * 16777619u;
+        b = b * 33u + (u8)url[k];
+    }
+    *h1 = a;
+    *h2 = b;
+    *n = k;
+}
+
+static struct wf_cache_entry *wf_cache_find(struct wf_work *w, u32 h1, u32 h2, u32 n)
+{
+    if (!w->cache_mem)
+        return 0;
+    struct wf_cache_head *h = (struct wf_cache_head *)w->cache_mem;
+    u64 now = now_ms();
+    for (int i = 0; i < WF_CACHE_ENTRIES; i++) {
+        struct wf_cache_entry *e = &h->e[i];
+        if (!e->valid || e->hash != h1 || e->hash2 != h2 || e->url_len != n)
+            continue;
+        if (now - e->stamp > WF_CACHE_MS || e->stamp > now) {   /* (stale, or from before a restart) */
+            e->valid = 0;
+            return 0;
+        }
+        return e;
+    }
+    return 0;
+}
+
+static void wf_cache_store(struct wf_work *w, u32 h1, u32 h2, u32 n, const struct web_response *resp)
+{
+    if (!w->cache_mem || resp->status != 200 || !resp->data || !resp->len || resp->len > WF_CACHE_ITEM_MAX)
+        return;
+    struct wf_cache_head *h = (struct wf_cache_head *)w->cache_mem;
+    u32 base = (sizeof(*h) + 15u) & ~15u, area = w->cache_size - base;
+    if (resp->len > area / 2)
+        return;
+    u32 at = (h->wp + 15u) & ~15u;
+    if (at < base || at + resp->len > w->cache_size)
+        at = base;                      /* (wrapped: from the start again) */
+    int slot = -1;
+    u64 oldest = ~0ull;
+    for (int i = 0; i < WF_CACHE_ENTRIES; i++) {
+        struct wf_cache_entry *e = &h->e[i];
+        if (e->valid && e->off < at + resp->len && at < e->off + e->len)
+            e->valid = 0;               /* (its bytes are about to be written over) */
+        if (e->valid && e->hash == h1 && e->hash2 == h2 && e->url_len == n)
+            e->valid = 0;               /* (an older copy of the same) */
+        if (!e->valid) {
+            if (slot < 0 || oldest)
+                slot = i, oldest = 0;
+        } else if (oldest && e->stamp < oldest) {
+            slot = i;
+            oldest = e->stamp;
+        }
+    }
+    struct wf_cache_entry *e = &h->e[slot];
+    wf_copy_bytes(w->cache_mem + at, resp->data, resp->len);
+    e->sum = wf_fnv(resp->data, resp->len);
+    e->hash = h1;
+    e->hash2 = h2;
+    e->url_len = n;
+    e->off = at;
+    e->len = resp->len;
+    e->stamp = now_ms();
+    e->tls = (u8)resp->used_tls;
+    e->checked = (u8)resp->cert_checked;
+    wf_copy(e->type, resp->content_type, sizeof(e->type));
+    wf_copy(e->charset, resp->charset, sizeof(e->charset));
+    e->valid = 1;
+    h->wp = at + resp->len;
+}
+
 /* ---- URL parsing, normalization & resolution ---- */
 static int is_disk_path(const char *s)
 {
@@ -489,7 +713,8 @@ int web_url_resolve(const char *base_url, const char *href, char *out, int cap)
         wf_copy(out, base_url ? base_url : "about:blank", cap);
         return 1;
     }
-    if (wf_starts_ci(href, "javascript:") || wf_starts_ci(href, "mailto:") || wf_starts_ci(href, "tel:")) {
+    if (wf_starts_ci(href, "javascript:") || wf_starts_ci(href, "mailto:") || wf_starts_ci(href, "tel:") ||
+        wf_starts_ci(href, "play:")) {     /* (play:<url>: a video for the box's player, browser.c) */
         wf_copy(out, href, cap);
         return 1;
     }
@@ -684,11 +909,13 @@ void web_cookie_set(const char *url, const char *line)
 
     while (*line == ' ' || *line == '\t')
         line++;
-    char cname[48], cval[160], cdom[64], cpath[64];
-    int nk = 0, vk = 0;
+    char cname[48], cval[WF_COOKIE_VALUE_MAX], cdom[64], cpath[64];
+    int nk = 0, vk = 0, too_long = 0;
     while (*line && *line != '=' && *line != ';' && *line != '\r' && *line != '\n') {
         if (nk < (int)sizeof(cname) - 1)
             cname[nk++] = *line;
+        else
+            too_long = 1;
         line++;
     }
     cname[nk] = 0;
@@ -698,9 +925,13 @@ void web_cookie_set(const char *url, const char *line)
     while (*line && *line != ';' && *line != '\r' && *line != '\n') {
         if (vk < (int)sizeof(cval) - 1)
             cval[vk++] = *line;
+        else
+            too_long = 1;
         line++;
     }
     cval[vk] = 0;
+    if (too_long)
+        return;                                 /* (kept whole or not at all) */
     wf_copy(cdom, host, sizeof(cdom));
     wf_copy(cpath, "/", sizeof(cpath));
 
@@ -769,6 +1000,8 @@ int web_cookie_header(const char *url, char *out, int cap)
         int pl = wf_len(c->path);
         if (pl > 1 && !wf_starts_ci(target, c->path))
             continue;
+        if (at + 2 + wf_len(c->name) + 1 + wf_len(c->value) >= cap)
+            continue;                           /* (whole cookies only) */
         if (at > 0)
             at = wf_append(out, at, cap, "; ");
         at = wf_append(out, at, cap, c->name);
@@ -1542,10 +1775,6 @@ retry_fresh:
                     break;
                 }
             }
-            if (!dns_cached && wf_eq_ci(connect_host, "elektroda.pl")) {   /* TEMPORARY TEST: via the PC relay */
-                ip[0] = 192; ip[1] = 168; ip[2] = 0; ip[3] = 213;
-                dns_cached = 1;
-            }
             if (!dns_cached) {
                 if (w->poll_fn) {
                     int ok_dns = 0;
@@ -1630,8 +1859,10 @@ retry_fresh:
         at = wf_append(w->req, at, WF_REQ_MAX, ":");
         at = wf_append_u32(w->req, at, WF_REQ_MAX, port);
     }
+    at = wf_append(w->req, at, WF_REQ_MAX, "\r\nUser-Agent: ");
     at = wf_append(w->req, at, WF_REQ_MAX,
-                   "\r\nUser-Agent: " WEB_USER_AGENT "\r\nAccept: ");
+                   !via_proxy && is_video_site_host(host) ? WEB_CLIENT_AGENT : WEB_USER_AGENT);
+    at = wf_append(w->req, at, WF_REQ_MAX, "\r\nAccept: ");
     at = wf_append(w->req, at, WF_REQ_MAX,
                    req->accept ? req->accept :
                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8");
@@ -1643,8 +1874,8 @@ retry_fresh:
         at = wf_append(w->req, at, WF_REQ_MAX, req->referer);
         at = wf_append(w->req, at, WF_REQ_MAX, "\r\n");
     }
-    char cookie_buf[512];
-    if (web_cookie_header(url, cookie_buf, sizeof(cookie_buf)) > 0) {
+    char *cookie_buf = w->cookie_hdr;
+    if (web_cookie_header(url, cookie_buf, sizeof(w->cookie_hdr)) > 0) {
         at = wf_append(w->req, at, WF_REQ_MAX, "Cookie: ");
         at = wf_append(w->req, at, WF_REQ_MAX, cookie_buf);
         at = wf_append(w->req, at, WF_REQ_MAX, "\r\n");
@@ -1714,6 +1945,11 @@ retry_fresh:
     hp.stop_on_cap = (req->max_bytes > 0 && req->max_bytes < WF_RAW_CAP - 1) ? 1 : 0;
     hp.req_url = url;
 
+    u32 idle_ms = (!req->dest || !req->dest[0] || wf_eq_ci(req->dest, "document")) ? WF_DOC_IDLE_MS : WF_IDLE_MS;
+#ifndef WEB_HOST
+    if (is_tls)
+        tls_set_idle(idle_ms);
+#endif
     u64 last_io = now_ms();
     int peer_eof = 0;
     while (hp.phase != PH_DONE && hp.phase != PH_ERROR) {
@@ -1740,8 +1976,9 @@ retry_fresh:
                     peer_eof = 1;
                     break;
                 }
-                if (now_ms() - last_io > WF_IDLE_MS) {
-                    wf_copy(resp->why, "server sent no data for 8 s", sizeof(resp->why));
+                if (now_ms() - last_io > idle_ms) {
+                    wf_copy(resp->why, idle_ms == WF_DOC_IDLE_MS ? "server sent no data for 20 s"
+                                                                 : "server sent no data for 8 s", sizeof(resp->why));
                     break;
                 }
                 if (w->poll_fn ? w->poll_fn() : (uart_getc() == 3)) {
@@ -1881,6 +2118,34 @@ int web_fetch(const struct web_request *req, struct web_response *resp)
     wf_copy(resp->why, "network fetch disabled in host unit build", sizeof(resp->why));
     return 0;
 #else
+    /* the session cache: an answer kept from an earlier page */
+    u32 ch1 = 0, ch2 = 0, cn = 0;
+    int cacheable = w->cache_mem && wf_cacheable(req, w->cur_url);
+    if (cacheable) {
+        wf_url_hashes(w->cur_url, &ch1, &ch2, &cn);
+        struct wf_cache_entry *e = wf_cache_find(w, ch1, ch2, cn);
+        if (e && (e->off > w->cache_size || e->len > w->cache_size - e->off ||
+                  wf_fnv(w->cache_mem + e->off, e->len) != e->sum)) {
+            e->valid = 0;               /* (written over since: a game player's pictures) */
+            e = 0;
+        }
+        if (e && (!req->max_bytes || e->len <= req->max_bytes)) {
+            u8 *buf = wf_raw_buf();     /* (a copy: callers may change what they are given) */
+            wf_copy_bytes(buf, w->cache_mem + e->off, e->len);
+            buf[e->len] = 0;
+            resp->status = 200;
+            resp->data = buf;
+            resp->len = e->len;
+            resp->used_tls = e->tls;
+            resp->cert_checked = e->checked;
+            resp->from_cache = 1;
+            wf_copy(resp->content_type, e->type, sizeof(resp->content_type));
+            wf_copy(resp->charset, e->charset, sizeof(resp->charset));
+            e->stamp = now_ms();        /* (used: kept the longest) */
+            w->cache_hits++;
+            return 1;
+        }
+    }
     struct web_request cur_req = *req;
     for (int hop = 0; hop < WF_REDIRECTS; hop++) {
         wf_copy(resp->final_url, w->cur_url, sizeof(resp->final_url));
@@ -1914,6 +2179,8 @@ int web_fetch(const struct web_request *req, struct web_response *resp)
             continue;
         }
         resp->elapsed_ms = (u32)(now_ms() - t0);
+        if (cacheable)
+            wf_cache_store(w, ch1, ch2, cn, resp);
         return 1;
     }
     wf_copy(resp->why, "too many HTTP redirects", sizeof(resp->why));

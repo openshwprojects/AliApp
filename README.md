@@ -113,6 +113,7 @@ is on the include path, so a file includes any header by its name alone.
 | `src/emulators/common/` | CPU and sound cores several systems use: Z80, 68000, 6809, V30, YM2151, OPL2, the CD-ROM interface |
 | `examples/` | `app.c`: the small v1-v3 application (`python build.py --version v3`) |
 | `third_party/bearssl/` | BearSSL 0.6 for TLS (MIT, its `LICENSE.txt`) |
+| `third_party/pvaac/` | PacketVideo's AAC decoder from Android 4.0 for the video player's sound (Apache 2.0, its `LICENSE`, `README.txt`) |
 
 - `base/dump_maciej.bin`: maciej_333's Opticum HD N2 flash, the image `AliApp_M3801.*` is packed into;
   `base/cabletech_urz0083q.bin`: a Cabletech URZ0083Q's flash (AliSimulator's

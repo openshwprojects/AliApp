@@ -2752,6 +2752,24 @@ static s32 eval_calc_factor(struct calc_parser_ctx *c, int *out_is_len)
     while (c->pos < c->len && cl_isspace((u8)c->s[c->pos])) c->pos++;
     if (c->pos >= c->len) { c->ok = 0; *out_is_len = 0; return 0; }
 
+    /* env(safe-area-inset-top[, fallback]): this screen has no notch or on-screen keyboard -- the fallback,
+       else 0px (wykop.pl's header: calc(48px + env(safe-area-inset-top)) -- unknown, the whole calc was
+       dropped and the header grew over the page) */
+    if (c->pos + 4 <= c->len && cl_strncasecmp(c->s + c->pos, "env(", 4) == 0) {
+        c->pos += 4;
+        while (c->pos < c->len && c->s[c->pos] != ',' && c->s[c->pos] != ')') c->pos++;
+        s32 v = 0;
+        int is_l = 1;
+        if (c->pos < c->len && c->s[c->pos] == ',') {
+            c->pos++;
+            v = eval_calc_expr(c, &is_l);
+        }
+        while (c->pos < c->len && c->s[c->pos] != ')') c->pos++;
+        if (c->pos < c->len) c->pos++;
+        *out_is_len = 1;
+        return v;
+    }
+
     /* Nested function: calc(...), min(...), max(...), clamp(...) */
     if (c->pos + 5 <= c->len && (cl_strncasecmp(c->s + c->pos, "calc(", 5) == 0 ||
                                  cl_strncasecmp(c->s + c->pos, "min(", 4) == 0 ||
@@ -2895,6 +2913,7 @@ static struct css_len parse_css_length(const char *s, int len, int parent_font_p
     if (cl_contains_ci(s, len, "-content")) return out;
 
     if (len > 5 && (cl_strncasecmp(s, "calc(", 5) == 0 ||
+                    cl_strncasecmp(s, "env(", 4) == 0 ||
                     cl_strncasecmp(s, "min(", 4) == 0 ||
                     cl_strncasecmp(s, "max(", 4) == 0 ||
                     cl_strncasecmp(s, "clamp(", 6) == 0)) {
@@ -5422,6 +5441,40 @@ struct img_scale_ctx {
     int saw_transparent;
 };
 
+/* the scaler set for rows of src_w x src_h into dw x dh at `out`: its steps, its columns' map, its sums zeroed */
+static void img_scale_setup(struct layout_state *ls, struct img_scale_ctx *ctx, u32 src_w, u32 src_h, u32 dw,
+                            u32 dh, u16 *out)
+{
+    ctx->ls = ls;
+    ctx->src_w = src_w;
+    ctx->src_h = src_h;
+    ctx->dst_w = dw;
+    ctx->dst_h = dh;
+    ctx->x_step = src_w / dw;
+    if (ctx->x_step < 1u) ctx->x_step = 1u;
+    if (ctx->x_step > 4u) ctx->x_step = 4u;
+    ctx->y_step = src_h / dh;
+    if (ctx->y_step < 1u) ctx->y_step = 1u;
+    if (ctx->y_step > 4u) ctx->y_step = 4u;
+    ctx->y_skip = 0;
+    ctx->out = out;
+    ctx->cur_oy = 0;
+    ctx->rows_acc = 0;
+    ctx->saw_transparent = 0;
+    for (u32 x = 0; x < dw; x++) ls->img_cols[x] = 0;
+    for (u32 x = 0; x < dw * 4; x++) ls->img_acc[x] = 0;
+    for (u32 x = 0; x < src_w; x++) ls->img_alpha_row[x] = 255;
+    for (u32 x = 0; x < src_w; x += ctx->x_step) {
+        u16 mx = (u16)((x * dw) / src_w);
+        ls->img_xmap[x] = mx;
+        ls->img_cols[mx]++;
+    }
+}
+
+/* JPEGs the video engine decoded (since the start); why it did not take the last JPEG (0: it did, or no JPEG) */
+u32 image_hw_jpegs;
+const char *image_hw_why;
+
 static void img_scale_flush(struct img_scale_ctx *c)
 {
     if (!c->rows_acc || c->cur_oy >= c->dst_h) return;
@@ -5680,31 +5733,7 @@ int css_image_decode_into_slot(struct layout_state *ls, int slot, u8 *raw, u32 l
     for (u32 i = 0; i < needed; i++) out_px[i] = bg16;
 
     struct img_scale_ctx ctx;
-    ctx.ls = ls;
-    ctx.src_w = info.width;
-    ctx.src_h = info.height;
-    ctx.dst_w = dw;
-    ctx.dst_h = dh;
-    ctx.x_step = info.width / dw;
-    if (ctx.x_step < 1u) ctx.x_step = 1u;
-    if (ctx.x_step > 4u) ctx.x_step = 4u;
-    ctx.y_step = info.height / dh;
-    if (ctx.y_step < 1u) ctx.y_step = 1u;
-    if (ctx.y_step > 4u) ctx.y_step = 4u;
-    ctx.y_skip = 0;
-    ctx.out = out_px;
-    ctx.cur_oy = 0;
-    ctx.rows_acc = 0;
-    ctx.saw_transparent = 0;
-
-    for (u32 x = 0; x < dw; x++) ls->img_cols[x] = 0;
-    for (u32 x = 0; x < dw * 4; x++) ls->img_acc[x] = 0;
-    for (u32 x = 0; x < info.width; x++) ls->img_alpha_row[x] = 255;
-    for (u32 x = 0; x < info.width; x += ctx.x_step) {
-        u16 mx = (u16)((x * dw) / info.width);
-        ls->img_xmap[x] = mx;
-        ls->img_cols[mx]++;
-    }
+    img_scale_setup(ls, &ctx, info.width, info.height, dw, dh, out_px);
 
     extern u8 image_bg_rgb[3];
     extern u8 *image_alpha_row;
@@ -5731,11 +5760,33 @@ int css_image_decode_into_slot(struct layout_state *ls, int slot, u8 *raw, u32 l
     image_bg_rgb[0] = image_bg_rgb[1] = image_bg_rgb[2] = 0;
     free(work);
 #else
+    /* a baseline JPEG: the video engine first (jpeghw.c: 1920 x 1080 in 56 ms against the CPU's 1030), made at a
+       1/2, 1/4 or 1/8 of its size when that is still no less than shown -- the page's decoders take the same
+       work RAM (IMAGE_WORK_PHYS), the engine the video player's (never at the same time) */
+    const char *err = "not tried";
+    u32 hw_w = 0, hw_h = 0, hw_ms = 0;
+    image_hw_why = 0;
+    if (info.kind && info.kind[0] == 'J') {
+        image_hw_why = jpeghw_plan(raw, len, (u32)(unsigned long)raw & 0x1FFFFFFFu, dw, dh, &hw_w, &hw_h);
+        if (!image_hw_why && (!hw_w || !hw_h || hw_w > 4096u))
+            image_hw_why = "too wide";
+        if (!image_hw_why) {
+            img_scale_setup(ls, &ctx, hw_w, hw_h, dw, dh, out_px);
+            err = jpeghw_run(IMAGE_WORK_PHYS, IMAGE_WORK_SIZE, img_scale_row, &ctx, &hw_ms);
+            if (!err)
+                image_hw_jpegs++;
+            else {                      /* (no row came: the CPU's decoder from the start) */
+                image_hw_why = err;
+                img_scale_setup(ls, &ctx, info.width, info.height, dw, dh, out_px);
+            }
+        }
+    }
     extern u8 image_row_stride;
     image_row_stride = (info.height >= dh * 2u) ? 2u : 0u;
     if (image_row_stride == 2u) ctx.y_step = 1u;
     u8 *work = (u8 *)KSEG0(IMAGE_WORK_PHYS);
-    const char *err = image_decode(raw, len, work, IMAGE_WORK_SIZE, img_scale_row, &ctx);
+    if (err)
+        err = image_decode(raw, len, work, IMAGE_WORK_SIZE, img_scale_row, &ctx);
     image_row_stride = 0;
     image_alpha_row = 0;
     image_bg_rgb[0] = image_bg_rgb[1] = image_bg_rgb[2] = 0;

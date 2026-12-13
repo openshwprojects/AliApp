@@ -679,19 +679,21 @@ int ntp_clock_text(char *buf, int size)          /* the TV's SYSTEM box */
 }
 
 /* the clock set after DHCP's first address, without holding the main loop up: the DNS question, then the NTP
-   request, each answer looked for on the next passes; three tries */
+   request, each answer looked for on the next passes; three tries 3 s apart, then one every 30 s until it is
+   set -- after a restart the first three were sometimes all lost (the USB hub still being set up), and a box
+   without the time refuses every https:// site (no certificate can be checked) */
 static int auto_state, auto_tries;      /* 0 waiting for DHCP, 1 due, 2 DNS asked, 3 NTP asked, 4 done */
 static u64 auto_at;
 static u8 auto_ip[4];
 
 static const char *auto_retry(u64 now)
 {
-    if (++auto_tries >= 3) {
-        auto_state = 4;
-        return "ntp: no answer from " NTP_DEFAULT ": the clock is not set ('ntp' asks again)";
-    }
+    ++auto_tries;
     auto_state = 1;
-    auto_at = now + 3000;
+    auto_at = now + (auto_tries < 3 ? 3000 : 30000);
+    if (auto_tries == 3)
+        return "ntp: no answer from " NTP_DEFAULT " yet: the clock is not set -- asked again every 30 s ('ntp' asks "
+               "now)";
     return 0;
 }
 
@@ -1237,8 +1239,16 @@ const char *net_poll(void)
 
 void cmd_netstat(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc >= 2 && argv[1][0] == 'w') {       /* 'netstat window [bytes]': the receive window's most */
+        if (argc >= 3) {
+            u32 v = 0;
+            for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++)
+                v = v * 10u + (u32)(*p - '0');
+            tcp_set_window(v);
+        }
+        uprintf("TCP receive window: at most %u bytes\n", tcp_window_max());
+        return;
+    }
     tcp_list();
     if (tn >= 0)
         uprintf("telnet console (port %u): %u.%u.%u.%u connected\n", TELNET_PORT, tn_ip[0], tn_ip[1], tn_ip[2],

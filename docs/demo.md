@@ -610,7 +610,27 @@ masked, everything polled) for the same bootloader. It prints the same banner an
   - Video files on the chip's own MPEG-2 and H.264 decoders (`av.c`,
     `avc.c`, `mp2.c`; commands `play [-n frames] [-x] [-k] [-v] [-1] <file>`
     and `av <status|shot|show|off|reset>`; Enter on a .ts / .mpg / .m2v /
-    .vob / .264 / .h264 / .mp4 / .m4v / .mov in the explorer).
+    .vob / .264 / .h264 / .mp4 / .m4v / .mov in the explorer). A file on a
+    web server plays too (`play http(s)://...`, `netstream.c`): a GET with
+    a Range header from the byte wanted, redirects followed (YouTube's video
+    servers' URLs are 2-3 KB long), a seek forward by up to 4 MB read
+    through (an .mp4's sound samples between its video's), a longer one or
+    one back a new request; TLS records taken only whole while pictures are
+    due (`tls_read_nowait`: waiting for the rest of a 16 KB record had made
+    a 640 x 360 film late). The browser plays a `<video>` (its MP4 source)
+    or a link to an .mp4 on it, and takes youtube.com / youtu.be to an
+    Invidious server (`yt`; YouTube's own site is a JavaScript application):
+    on the box a 3:33 YouTube film (H.264 Main 3.0, 640 x 360, 25 frames/s)
+    ran 2346 pictures in 93.9 s, none late, 80 KB/s, one request. An .mp4's
+    AAC (LC) sound plays too (`aac.c` on PacketVideo's decoder from Android
+    4.0, `third_party/pvaac`, Apache 2.0): the AAC track indexed beside the
+    video's, both read in the file's order (a network file is read once,
+    forwards), each frame into the sound FIFO after its 2-byte length,
+    decoded to mono and brought to 48 kHz from the first picture on -- on the
+    box ~1 ms a frame (4% of the CPU), 750 pictures of that film in 30.06 s,
+    none late, with 30.09 s of sound. The decoder's code (77 KB) needed room
+    under the program's 8 MB: tcp.c's buffers (896 KB) moved out of .bss to
+    0x00D00000.
     dump.bin runs every A/V driver on the one MIPS (no second core on the
     S3811): DECV_S3601 for MPEG-1/2, DECV_AVC for H.264 (the same block's
     second engine, below), DECA = ALi's libmpg on the CPU, SND (`snd.c`). The

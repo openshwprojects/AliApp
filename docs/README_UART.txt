@@ -123,16 +123,18 @@ A command may also start with '/' (e.g. /restart, /lsusb).
                        -c: both, compared, nothing shown)
   play [-n frames] [-x] [-k] [-v] [-1] <file>
                        a film from a file (.ts, .mpg, .m2v, .vob, .264, .mp4,
-                       .mov: MPEG-2, MPEG-1 or H.264 video, MPEG sound; the
-                       sound of .mp4, AAC, does not play) on the TV, decoded
-                       by the chip's hardware MPEG-2 / H.264 decoders;
-                       sound through "snd". Esc,
+                       .mov: MPEG-2, MPEG-1 or H.264 video, MPEG sound, an
+                       .mp4's AAC sound) on the TV, decoded by the chip's
+                       hardware MPEG-2 / H.264 decoders; sound through "snd"
+                       (in mono). Esc,
                        Ctrl-C, q or EXIT on the remote ends; -n that many
                        frames, -x as fast as it decodes (no sound), -k the
                        last frame stays on the TV (Esc on the USB keyboard,
                        EXIT on the remote or "av off" removes it), -v each
                        frame described, -1 the picture at its own size
-                       (instead of the screen's height)
+                       (instead of the screen's height). The file can be on a
+                       web server too: play http(s)://... (each seek is a
+                       request from that byte; redirects followed)
   av <command>         the video decoder and the picture layer: av status
                        (registers), av shot <file.bmp|file.yuv> (the last
                        frame to a file), av show, av off (the menu back),
@@ -635,9 +637,27 @@ A command may also start with '/' (e.g. /restart, /lsusb).
                        bookmarks; built-in about:home, about:demo,
                        about:bookmarks and about:help (-f frames, -s keep on
                        TV, -k script, --insecure, --no-js, --no-img).
+                       A <video> on a page, or a link to an .mp4, plays on
+                       "play". YouTube's site is a JavaScript application:
+                       youtube.com and youtu.be links go to an Invidious
+                       server instead (invidious.tiekoetter.com; another with
+                       --invidious <host>), YouTube as plain HTML pages.
+                       A page is drawn before its pictures come in (those in
+                       view first); its styles, scripts and pictures are
+                       kept 10 minutes (1.25 MB), so the next page of a site
+                       takes them from memory. --timing: each load's stages
+                       and times on the console.
+                       Baseline JPEGs are decoded by the chip's video engine
+                       (progressive ones by the CPU).
+  yt [search words | -v video-id | url]
+                       YouTube in the browser through Invidious: the search
+                       results, a video's page; its video plays on "play"
+                       (H.264, 360p, its AAC sound in mono). -i <host>
+                       another Invidious server
   ntp [server] / date  the clock from the network (set by itself after DHCP)
                        / date and time: UTC and Polish (CET / CEST)
   netstat              TCP: ports, connections, counters
+  netstat window [n]   the TCP receive window's most (bytes; 32768)
   loop                 the main loop: passes, the slowest one, what took long
   Over the network: telnet <tuner's address> (port 23) - the same command line
   as on the UART; python tools/aliapp_netload.py <address> [app.bin] - a new
@@ -806,15 +826,17 @@ H.264 on the box: the Sintel trailer 1920 x 1080, 24 frames/s, plays in real
 time with sound (1253 frames in 52.6 s, none late), the frames read from
 memory identical to ffmpeg's byte for byte, the picture on the TV checked by
 eye. .mp4 / .mov files: the H.264 picture plays (720p from an .mp4 file in
-real time, frames identical to ffmpeg's), the sound (usually AAC) does not -
-the film plays without sound; with sound: convert it to .ts, e.g.
-"ffmpeg -i film.mp4 -c:v copy -c:a mp2 film.ts". Not supported: interlaced
-H.264 (1080i, common in HD TV recordings), 10 bits, 4:2:2, HEVC (DVB-T2 in
-Poland and newer phones: the chip has no decoder for it), fragmented .mp4
-files (moof). Upload the files over FTP. Earlier v4 releases could corrupt a
-file uploaded over FTP to a USB disk (a few dozen bytes in a few places; a bug
-in the handling of the USB controller's DMA, fixed) - files uploaded before
-are worth comparing with the original.
+real time, frames identical to ffmpeg's) and plain AAC (AAC-LC) sound with
+it, in mono, by PacketVideo's decoder (third_party/pvaac, Apache 2.0; about
+1 ms of the CPU a frame); HE-AAC plays its core only, without the upper
+band, and other sound (AC-3, Opus, MP3 in .mp4) does not play -- convert it
+to .ts, e.g. "ffmpeg -i film.mp4 -c:v copy -c:a mp2 film.ts". Not supported:
+interlaced H.264 (1080i, common in HD TV recordings), 10 bits, 4:2:2, HEVC
+(DVB-T2 in Poland and newer phones: the chip has no decoder for it),
+fragmented .mp4 files (moof). Upload the files over FTP. Earlier v4 releases
+could corrupt a file uploaded over FTP to a USB disk (a few dozen bytes in a
+few places; a bug in the handling of the USB controller's DMA, fixed) - files
+uploaded before are worth comparing with the original.
 A PC with DOS: "dos file.exe" or Enter in the explorer (.exe, .com, or a
 multi-file .zip such as DOOM: 386 32-bit protected mode / DOS/4GW, 8 MB XMS,
 VGA Mode 13h and Mode X, AdLib YM3812 OPL2 + Sound Blaster 2.0 DMA + PC

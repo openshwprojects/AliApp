@@ -2876,7 +2876,7 @@ static struct js_val js_prop_get(struct js_vm *vm, struct js_val obj, const char
             if (js_strcmp(prop, "readyState") == 0)      return js_mk_cstr(vm, "complete");
             if (js_strcmp(prop, "URL") == 0 || js_strcmp(prop, " documentURI") == 0) return js_mk_cstr(vm, vm->doc->base_url);
             if (js_strcmp(prop, "cookie") == 0) {
-                char cbuf[512];
+                char cbuf[4096];                 /* (cookies up to WF_COOKIE_VALUE_MAX, whole ones only) */
                 web_cookie_header(vm->doc->base_url, cbuf, sizeof(cbuf));
                 return js_mk_cstr(vm, cbuf);
             }

@@ -11,8 +11,11 @@
 #include "css_layout.h"
 #include "js_engine.h"
 #include "browser.h"
+#include "av.h"
 
-#define BR_MAGIC        0x414C4252u     /* "ALBR" */
+/* "ALBR", and the state's size: a build whose browser_state is laid out otherwise starts it afresh instead of
+   reading the last build's (netload keeps RAM, a restart too) */
+#define BR_MAGIC        (0x414C4252u ^ (u32)sizeof(struct browser_state))
 #define TOP_BAR_H       46
 #define STATUS_BAR_H    24
 #define SCROLLBAR_W     12
@@ -62,6 +65,14 @@ struct browser_state {
     int  check_cert;
     int  reader_mode;
     int  console_open;
+    char auto_reader_host[64];          /* Reader Mode (and no JS) the browser chose for this site's pages */
+    int  timing;                        /* --timing: each load's stages on the console */
+    int  timing_paint;                  /* the first picture after a load still to come */
+    int  reload_page;                   /* the page loaded again (its images: the video player used their RAM) */
+    u64  timing_t0;                     /* the load's start (ms) */
+    int  auto_js_was;                   /* js_enabled before it did */
+    int  no_auto_reader;                /* the user switched Reader Mode himself: not chosen again */
+    u32  parsed_text;                   /* the page's text characters as it came (before its scripts) */
 
     /* Navigation history & bookmarks */
     struct hist_entry     hist[MAX_HISTORY];
@@ -141,6 +152,8 @@ struct browser_state {
 };
 
 typedef char check_browser_state_fits[(sizeof(struct browser_state) <= BROWSER_STATE_SIZE) ? 1 : -1];
+/* (browser.h: the state's 2 MB shared with tls.c's arena and web_fetch's session cache) */
+typedef char check_browser_state_room[(sizeof(struct browser_state) <= BROWSER_TLS_OFFSET) ? 1 : -1];
 
 extern void gfx_cursor_hand(int is_hand);
 
@@ -220,10 +233,56 @@ static int is_tracker_or_ad_url(const char *url)
     static const char *const skip[] = {
         "googletagmanager", "googlesyndication", "google-analytics", "doubleclick",
         "connect.facebook", "gemius.pl", "criteo", "hotjar", "clarity.ms",
-        "cloudflareinsights", "chartbeat", "optimizely", "sentry.io", "scorecardresearch"
+        "cloudflareinsights", "chartbeat", "optimizely", "sentry.io", "scorecardresearch",
+        /* ad-block "recovery" scripts: they test the page's environment and navigate away to an error page
+           when it is not a desktop browser's (wykop.pl: html-load.com -> report.error-report.com, "Vital API
+           blocked (eval)") -- and ad exchanges that only spend the few scripts a page gets */
+        "html-load.com", "error-report.com", "btloader.com", "spolecznosci.net", "adnxs.com",
+        "pubmatic.com", "rubiconproject.com", "smartadserver.com", "adform.net", "openx.net",
+        /* Google's sign-in (Google Identity Services): no Google sign-in can work here, and its 80 KB client
+           took elektroda.pl 3.7 s of a 13.6 s load */
+        "accounts.google.com/gsi/"
     };
     for (unsigned i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
         if (br_contains_ci(url, skip[i])) return 1;
+    }
+    return 0;
+}
+
+/* An inline script of an ad-block "recovery" vendor (wykop.pl carries three: they hide the page, test the
+   environment and send it to an error page) -- skipped like the external ones, by the vendor's marks:
+   its loader tag's data-sdk attribute (html-load.com's, data-sdk="l/1.2.13"); code hidden in zero-width
+   characters (Function("ﾠ", ...) over U+200B..U+200D / U+FEFF); or both Cloudflare's and WP Rocket's
+   opt-out attributes on code that starts with its string-shuffling "((...)=>{...(async()=>{" */
+static int is_ad_recovery_inline(const struct dom_doc *doc, int sn)
+{
+    if (dom_attr_get(doc, sn, "data-sdk"))
+        return 1;
+    const u8 *code = 0;
+    for (int c = doc->nodes[sn].first_child; c >= 0; c = doc->nodes[c].next_sib)
+        if (doc->nodes[c].type == DOM_TEXT) {
+            code = (const u8 *)dom_str(doc, doc->nodes[c].name_or_text);
+            break;
+        }
+    if (!code)
+        return 0;
+    int zw = 0;
+    for (const u8 *p = code; *p && zw < 64; p++)
+        if ((p[0] == 0xE2 && p[1] == 0x80 && p[2] >= 0x8B && p[2] <= 0x8D) ||
+            (p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF))
+            zw++;
+    if (zw >= 64)
+        return 1;
+    if (dom_attr_get(doc, sn, "data-cfasync") && dom_attr_get(doc, sn, "nowprocket") &&
+        code[0] == '(' && code[1] == '(') {
+        static const char mark[] = "(async()=>{";
+        for (int i = 0; i < 200 && code[i]; i++) {
+            int k = 0;
+            while (mark[k] && code[i + k] == (u8)mark[k])
+                k++;
+            if (!mark[k])
+                return 1;
+        }
     }
     return 0;
 }
@@ -500,8 +559,21 @@ static void browser_cpu_pump(void)
 }
 
 /* Draw immediate loading banner + red Stop [X] button so user sees live progress on TV */
+/* --timing: a line of the load's timeline (ms since its start) */
+static void timing_mark(struct browser_state *bs, const char *what, const char *detail, u32 n)
+{
+    if (!bs->timing)
+        return;
+    uprintf("[timing] %6u ms  %s%s%s", (u32)(now_ms() - bs->timing_t0), what, detail && detail[0] ? " " : "",
+            detail ? detail : "");
+    if (n)
+        uprintf(" (%u)", n);
+    uprintf("\n");
+}
+
 static void show_loading_stage(struct browser_state *bs, const char *stage, const char *detail)
 {
+    timing_mark(bs, stage, detail, 0);
     usnprintf(bs->status_msg, sizeof(bs->status_msg), "%s %s", stage, detail ? detail : "");
     u16 *bb = css_backbuf();
     struct render_surface sf;
@@ -601,6 +673,13 @@ static void on_js_navigate(void *ctx, const char *url)
     if (!bs || !url || !url[0]) return;
     if (!web_url_resolve(bs->cur_url, url, bs->pending_nav_url, sizeof(bs->pending_nav_url)))
         br_copy(bs->pending_nav_url, url, sizeof(bs->pending_nav_url));
+    if (is_tracker_or_ad_url(bs->pending_nav_url)) {
+        /* a script sending the page to an ad / anti-ad-block host (wykop.pl's inline ad-recovery loader:
+           report.error-report.com): refused, as a content blocker does -- the page stays */
+        uprintf("[browser] script navigation to %s refused (ad / tracker host)\n", bs->pending_nav_url);
+        bs->pending_nav_url[0] = 0;
+        return;
+    }
     bs->pending_nav = 1;
 }
 
@@ -829,6 +908,208 @@ static void load_ext_stylesheet(struct browser_state *bs, struct layout_state *l
         css_add_stylesheet(ls, bs->css_imp_tail, (u32)tail_len);
 }
 
+/* ---- video: the box's own player ('play', av.c) for <video> and links to video files ---- */
+
+/* a URL for the player: "play:<url>" (a <video> element's, rewrite_videos), an Invidious / YouTube video stream,
+   a file the player knows by its name (.mp4 .m4v .mov .mpg .mpeg .m2ts .264) */
+static int is_video_url(const char *url)
+{
+    if (br_starts_ci(url, "play:"))
+        return 1;
+    if (!br_starts_ci(url, "http://") && !br_starts_ci(url, "https://"))
+        return 0;
+    if ((br_contains_ci(url, "/latest_version?") && br_contains_ci(url, "itag=")) ||
+        br_contains_ci(url, "/videoplayback?"))
+        return 1;
+    int end = 0;                        /* (the path's end: before the query and the fragment) */
+    while (url[end] && url[end] != '?' && url[end] != '#')
+        end++;
+    static const char *const ext[] = {".mp4", ".m4v", ".mov", ".mpg", ".mpeg", ".m2ts", ".264"};
+    for (u32 k = 0; k < sizeof(ext) / sizeof(ext[0]); k++) {
+        int n = br_len(ext[k]);
+        if (end > n + 8 && br_starts_ci(url + end - n, ext[k]))
+            return 1;
+    }
+    return 0;
+}
+
+/* the video at `url` on the box's player (the page stays: drawn again after it) */
+static void play_video(struct browser_state *bs, const char *url)
+{
+    const char *u = br_starts_ci(url, "play:") ? url + 5 : url;
+    char *argv[3];
+    argv[0] = (char *)"play";
+    argv[1] = (char *)u;
+    argv[2] = 0;
+    uprintf("[browser] video %s: on the box's player (Esc, q or the remote's EXIT ends it)\n", u);
+    show_loading_stage(bs, "Opening the video", u);
+    web_fetch_close_idle();
+    int r = av_play(2, argv);
+    web_fetch_set_poll(browser_net_poll);       /* (tls.c's poll: the browser's again) */
+    usnprintf(bs->status_msg, sizeof(bs->status_msg), r < 0 ? "The video could not be played (the console says why)"
+                                                            : "The video ended");
+    bs->ui_dirty = 1;
+    bs->top_dirty = 1;
+    bs->status_dirty = 1;
+    /* the player's buffers (av.h: AV_ES_PHYS..) are the page's decoded images' RAM (BROWSER_PIXPOOL_PHYS): the
+       page is loaded again (its styles and images from the session cache) -- else its pictures were garbage */
+    bs->reload_page = 1;
+}
+
+/* every <video> as a link "play:<its video>" showing its poster and a play bar (the browser draws no video; the
+   box's player plays it): its src, or the <source> the player takes -- an MP4 (Invidious lists DASH first) */
+static void rewrite_videos(struct dom_doc *doc)
+{
+    static char href[WEB_URL_MAX + 8];
+    u32 count = doc->node_count;
+    for (u32 i = 1; i < count; i++) {
+        const struct dom_node *n = &doc->nodes[i];
+        if (n->type != DOM_ELEMENT || n->tag != TAG_UNKNOWN || n->parent < 0 ||
+            !br_eq_ci(dom_str(doc, n->name_or_text), "video"))
+            continue;
+        int parent = n->parent;
+        const char *best = dom_attr_get(doc, (int)i, "src");
+        int score = best && best[0] ? 2 : 0;
+        for (int c = n->first_child; c >= 0; c = doc->nodes[c].next_sib) {
+            if (doc->nodes[c].type != DOM_ELEMENT || doc->nodes[c].tag != TAG_SOURCE)
+                continue;
+            const char *s = dom_attr_get(doc, c, "src");
+            const char *t = dom_attr_get(doc, c, "type");
+            if (!s || !s[0])
+                continue;
+            int sc = !t || !t[0] ? 1 : br_starts_ci(t, "video/mp4") || br_starts_ci(t, "video/mp2t") ||
+                                        br_starts_ci(t, "video/quicktime") ? 3 : 0;
+            if (sc > score) {
+                score = sc;
+                best = s;
+            }
+        }
+        if (!score)
+            continue;
+        br_copy(href, "play:", sizeof(href));
+        if (!web_url_resolve(doc->base_url, best, href + 5, WEB_URL_MAX))
+            continue;
+        const char *poster = dom_attr_get(doc, (int)i, "poster");
+        int a = dom_create_element(doc, "a");
+        if (a < 0)
+            return;
+        dom_attr_set(doc, a, "href", href);
+        dom_attr_set(doc, a, "title", "Play on the box's video player");
+        dom_attr_set(doc, a, "class", "aliapp-video");
+        dom_attr_set(doc, a, "style", "display:block;max-width:960px;margin:0 auto;background:#000;color:#fff;"
+                                      "text-decoration:none;text-align:center");
+        /* the play bar first (a poster can be taller than the screen), then the poster */
+        int bar = dom_create_element(doc, "div");
+        if (bar > 0) {
+            dom_attr_set(doc, bar, "style", "padding:10px;background:#cc0000;color:#fff;font-size:22px;"
+                                            "font-weight:bold");
+            int t = dom_create_text(doc, "\xE2\x96\xB6 Play video (on the box's player: Esc, q or EXIT stops it)");
+            if (t > 0)
+                dom_append_child(doc, bar, t);
+            dom_append_child(doc, a, bar);
+        }
+        if (poster && poster[0]) {
+            int img = dom_create_element(doc, "img");
+            if (img > 0) {
+                dom_attr_set(doc, img, "src", poster);
+                dom_attr_set(doc, img, "alt", "video");
+                dom_attr_set(doc, img, "style", "display:block;margin:0 auto;max-width:100%;max-height:400px");
+                dom_append_child(doc, a, img);
+            }
+        }
+        dom_insert_before(doc, parent, a, (int)i);
+        dom_remove_node(doc, (int)i);
+        uprintf("[browser] <video> -> %s\n", href);
+    }
+}
+
+/* the page's text characters (no white space; not in script / style / head; not in nodes taken out of the
+   document) -- shown_only: those no display:none / visibility:hidden hides */
+extern int css_is_node_hidden(const struct layout_state *ls, const struct dom_doc *doc, int idx);
+static u32 page_text_chars(const struct layout_state *ls, const struct dom_doc *doc, int shown_only)
+{
+    u32 total = 0;
+    for (u32 i = 1; i < doc->node_count && total < 100000u; i++) {
+        const struct dom_node *n = &doc->nodes[i];
+        if (n->type != DOM_TEXT || n->parent <= 0)
+            continue;
+        int a = n->parent;
+        while (a > 0) {
+            u8 t = doc->nodes[a].tag;
+            if (t == TAG_SCRIPT || t == TAG_STYLE || t == TAG_NOSCRIPT || t == TAG_TEMPLATE || t == TAG_HEAD ||
+                t == TAG_TITLE)
+                break;
+            a = doc->nodes[a].parent;
+        }
+        if (a != 0)                     /* (under a script or style, or not in the document any more) */
+            continue;
+        if (shown_only && css_is_node_hidden(ls, doc, n->parent))
+            continue;
+        for (const char *c = dom_str(doc, n->name_or_text); *c; c++)
+            if (*c != ' ' && *c != '\n' && *c != '\t' && *c != '\r')
+                total++;
+    }
+    return total;
+}
+
+/* 'yt': the YouTube URL for its arguments (the browser takes it to the Invidious server): 0, -1 (usage said) */
+int browser_youtube_url(int argc, char **argv, char *out, int cap)
+{
+    int i = 1, at;
+    if (i + 1 < argc && br_eq_ci(argv[i], "-i")) {
+        web_video_site_set(argv[i + 1]);
+        i += 2;
+    }
+    if (i < argc && (br_eq_ci(argv[i], "-h") || br_eq_ci(argv[i], "--help"))) {
+        uprintf("usage: yt [-i invidious-server] [search words | -v video-id | youtube / youtu.be URL]\n"
+                "  YouTube through an Invidious server (now %s): its pages in the browser, a video on the box's\n"
+                "  player (H.264, 360p, its AAC sound in mono)\n", web_video_site());
+        return -1;
+    }
+    if (i >= argc) {
+        br_copy(out, "https://www.youtube.com/", cap);
+        return 0;
+    }
+    if (br_eq_ci(argv[i], "-v") && i + 1 < argc) {
+        at = 0;
+        br_copy(out, "https://www.youtube.com/watch?v=", cap);
+        at = br_len(out);
+        br_copy(out + at, argv[i + 1], cap - at);
+        return 0;
+    }
+    if (i + 1 == argc && (br_starts_ci(argv[i], "http") || br_contains_ci(argv[i], "youtu"))) {
+        if (br_starts_ci(argv[i], "http"))
+            br_copy(out, argv[i], cap);
+        else {
+            br_copy(out, "https://", cap);
+            br_copy(out + 8, argv[i], cap - 8);
+        }
+        return 0;
+    }
+    br_copy(out, "https://www.youtube.com/results?search_query=", cap);
+    at = br_len(out);
+    for (; i < argc && at < cap - 4; i++) {
+        if (out[at - 1] != '=')
+            out[at++] = '+';
+        at += web_url_encode(argv[i], out + at, cap - at, 1);
+    }
+    out[at] = 0;
+    return 0;
+}
+
+static void render_browser_ui(struct browser_state *bs);
+
+/* Reader Mode switched by the user (R / F9 / Aa): the browser does not choose it again this session */
+static void reader_toggled_by_user(struct browser_state *bs)
+{
+    bs->reader_mode ^= 1;
+    bs->no_auto_reader = 1;
+    if (bs->auto_reader_host[0]) {
+        bs->js_enabled = bs->auto_js_was;
+        bs->auto_reader_host[0] = 0;
+    }
+}
+
 static void load_page(struct browser_state *bs, const char *target_url,
                       const char *method, const char *post_body, u32 post_len,
                       int push_history, int restore_scroll_y)
@@ -856,10 +1137,33 @@ static void load_page(struct browser_state *bs, const char *target_url,
     char norm_url[WEB_URL_MAX];
     if (br_starts_ci(target_url, "http://") || br_starts_ci(target_url, "https://") ||
         br_starts_ci(target_url, "about:") || br_starts_ci(target_url, "data:") ||
-        br_starts_ci(target_url, "file://")) {
+        br_starts_ci(target_url, "file://") || br_starts_ci(target_url, "play:")) {
         br_copy(norm_url, target_url, sizeof(norm_url));
     } else {
         web_url_from_input(target_url, norm_url, sizeof(norm_url));
+    }
+    {
+        char yt_url[WEB_URL_MAX];       /* (YouTube's pages are a JavaScript application: its Invidious mirror's) */
+        if (web_youtube_rewrite(norm_url, yt_url, sizeof(yt_url))) {
+            uprintf("[browser] YouTube: %s -> %s (Invidious)\n", norm_url, yt_url);
+            br_copy(norm_url, yt_url, sizeof(norm_url));
+        }
+    }
+    if (bs->auto_reader_host[0]) {      /* (the Reader Mode the browser chose: only while on that site) */
+        char h[64];
+        web_url_host(norm_url, h, sizeof(h));
+        if (!br_eq_ci(h, bs->auto_reader_host)) {
+            bs->reader_mode = 0;
+            bs->js_enabled = bs->auto_js_was;
+            bs->auto_reader_host[0] = 0;
+        }
+    }
+    bs->parsed_text = 0;
+    if (is_video_url(norm_url)) {       /* (the box's player; the page stays) */
+        bs->loading_stage = 0;
+        play_video(bs, norm_url);
+        net_command(0);
+        return;
     }
 
     /* Extract #hash anchor if present */
@@ -877,6 +1181,7 @@ static void load_page(struct browser_state *bs, const char *target_url,
     br_copy(bs->url_buf, norm_url, sizeof(bs->url_buf));
     bs->url_len = br_len(bs->url_buf);
     bs->url_caret = bs->url_len;
+    bs->timing_t0 = now_ms();
     show_loading_stage(bs, "Fetching", norm_url);
 
     u64 t_start = now_ms();
@@ -935,6 +1240,7 @@ static void load_page(struct browser_state *bs, const char *target_url,
         return;
     }
 
+    timing_mark(bs, "page fetched,", fetch_ok ? "bytes" : resp.why, fetch_ok ? resp.len : 0);
     bs->loading_stage = 2;
     bs->hovered_node = -1;
     bs->hover_url[0] = 0;
@@ -963,6 +1269,7 @@ static void load_page(struct browser_state *bs, const char *target_url,
             "<code>python tools/https_gateway.py</code> on your PC and start with "
             "<code>browser --proxy &lt;pc-ip&gt;:8088</code>.</p></div></body></html>",
             norm_url, resp.why[0] ? resp.why : "connection failed", norm_url);
+        dom_reset(doc, norm_url);       /* (the page before goes: its links are not this page's) */
         dom_parse_html(doc, (const u8 *)err_html, (u32)br_len(err_html), "utf-8");
         bs->sec_level = SEC_LOCAL;
         br_copy(bs->sec_label, "ERR", sizeof(bs->sec_label));
@@ -1016,6 +1323,8 @@ static void load_page(struct browser_state *bs, const char *target_url,
             show_loading_stage(bs, "Parsing HTML...", eff_url);
             dom_reset(doc, eff_url);
             dom_parse_html(doc, resp.data, resp.len, resp.charset);
+            rewrite_videos(doc);
+            bs->parsed_text = page_text_chars(ls, doc, 0);
             if (resp.status >= 400) {
                 char probe[96];
                 probe[0] = 0;
@@ -1083,8 +1392,10 @@ static void load_page(struct browser_state *bs, const char *target_url,
         }
     }
 
+    timing_mark(bs, "HTML parsed, external styles loaded; nodes", 0, doc->node_count);
     /* 2. Collect inline `<style>` rules */
     css_collect_document_styles(ls, doc, bs->reader_mode);
+    timing_mark(bs, "style rules collected", 0, 0);
 
     /* 3. Initialize JS VM and run `<script>` tags (inline + external) */
     js_vm_init(vm, doc, ls, 0);
@@ -1115,101 +1426,146 @@ static void load_page(struct browser_state *bs, const char *target_url,
                 u8 *p = (u8 *)&jreq; for (u32 k = 0; k < sizeof(jreq); k++) p[k] = 0;
                 jreq.url = s_url; jreq.referer = bs->cur_url; jreq.dest = "script";
                 jreq.max_bytes = 96 * 1024; jreq.check_cert = bs->check_cert;
-                if (web_fetch(&jreq, &jresp) && jresp.status >= 200 && jresp.status < 400 && jresp.data && jresp.len <= 90 * 1024) {
+                int jok = web_fetch(&jreq, &jresp);
+                timing_mark(bs, "  script fetched, bytes", 0, jok ? jresp.len : 0);
+                if (jok && jresp.status >= 200 && jresp.status < 400 && jresp.data && jresp.len <= 90 * 1024) {
                     js_eval_script_node(vm, sn, (const char *)jresp.data, jresp.len);
+                    timing_mark(bs, "  script run", 0, 0);
                     ext_loaded++;
                 }
+            } else if (is_ad_recovery_inline(doc, sn)) {
+                uprintf("[browser] inline ad-recovery script skipped\n");
             } else {
                 js_eval_script_node(vm, sn, 0, 0);
             }
         }
         js_fire_load_events(vm);
+        timing_mark(bs, "scripts run", 0, 0);
     }
 
-    /* 4. Fetch & decode visible inline `<img>` elements (raster PNG/JPEG/GIF/BMP, with srcset fallback) */
+    /* 4. Fetch & decode visible inline `<img>` elements (raster PNG/JPEG/GIF/BMP, with srcset fallback) -- the
+       page drawn first (its text and layout do not wait for a dozen image downloads: elektroda.pl's first
+       picture came after 13.6 s, 7 of them its images'), then drawn again with them by the main loop */
     if (fetch_ok && bs->img_enabled && !bs->cancel_load) {
+        bs->doc_h = css_layout_document(ls, doc, viewport_w(), viewport_h(bs), bs->reader_mode);
+        bs->last_dom_gen = doc->dirty_gen;
+        bs->scroll_x = 0;
+        bs->scroll_y = clamp_i(restore_scroll_y, 0, bs->doc_h > viewport_h(bs) ? bs->doc_h - viewport_h(bs) : 0);
+        render_browser_ui(bs);
+        timing_mark(bs, "page drawn before its images", 0, 0);
         extern void css_prepare_visibility(struct layout_state *ls, const struct dom_doc *doc, int vp_w, int vp_h, int reader_mode);
         extern int  css_is_node_hidden(const struct layout_state *ls, const struct dom_doc *doc, int idx);
         css_prepare_visibility(ls, doc, viewport_w(), viewport_h(bs), bs->reader_mode);
-        int img_loaded = 0;
+        int img_loaded = 0, pool_full = 0;
         u64 t_img_start = now_ms();
+        int vp_top = bs->scroll_y, vp_bottom = bs->scroll_y + viewport_h(bs);
         image_poll = browser_decode_poll;
-        for (u32 i = 1; i < doc->node_count && img_loaded < MAX_PAGE_IMGS && !bs->cancel_load; i++) {
-            if (now_ms() - t_img_start > 6000 || now_ms() - t_start > 15000) break;
-            const struct dom_node *nd = &doc->nodes[i];
-            if (nd->type != DOM_ELEMENT || nd->tag != TAG_IMG) continue;
-            if (css_is_node_hidden(ls, doc, (int)i)) continue;
-            const char *orig_src = dom_attr_get(doc, (int)i, "src");
-            const char *src = orig_src;
-            if (!src || !src[0] || is_unsupported_img_ext(src)) {
-                const char *dsrc = dom_attr_get(doc, (int)i, "data-src");
-                if (!dsrc || !dsrc[0] || is_unsupported_img_ext(dsrc))
-                    dsrc = dom_attr_get(doc, (int)i, "data-original");
-                if (!dsrc || !dsrc[0] || is_unsupported_img_ext(dsrc))
-                    dsrc = dom_attr_get(doc, (int)i, "data-lazy-src");
-                if (dsrc && dsrc[0] && !is_unsupported_img_ext(dsrc)) src = dsrc;
-            }
-            char ss_cand[WEB_URL_MAX];
-            const char *ss = dom_attr_get(doc, (int)i, "srcset");
-            if (!ss || !ss[0]) ss = dom_attr_get(doc, (int)i, "data-srcset");
-            if (ss && ss[0]) {
-                int has_w = 0;
-                if (pick_srcset_raster_url_ex(ss, ss_cand, sizeof(ss_cand), &has_w)) {
-                    if (!src || !src[0] || is_unsupported_img_ext(src) || has_w)
-                        src = ss_cand;
+        /* two passes: the images in the first screen's view, then the rest -- the view drawn again between
+           (what is seen is complete first; elektroda.pl's last 4 s were a 219 KB photo far down the page) */
+        for (int pass = 0; pass < 2 && !pool_full && !bs->cancel_load; pass++) {
+            int pass_loaded = 0;
+            for (u32 i = 1; i < doc->node_count && img_loaded < MAX_PAGE_IMGS && !bs->cancel_load; i++) {
+                if (now_ms() - t_img_start > 6000 || now_ms() - t_start > 15000) break;
+                const struct dom_node *nd = &doc->nodes[i];
+                if (nd->type != DOM_ELEMENT || nd->tag != TAG_IMG) continue;
+                int in_view = nd->box_y < vp_bottom && nd->box_y + (int)nd->box_h >= vp_top;
+                if (in_view != (pass == 0)) continue;
+                if (css_is_node_hidden(ls, doc, (int)i)) continue;
+                const char *orig_src = dom_attr_get(doc, (int)i, "src");
+                const char *src = orig_src;
+                if (!src || !src[0] || is_unsupported_img_ext(src)) {
+                    const char *dsrc = dom_attr_get(doc, (int)i, "data-src");
+                    if (!dsrc || !dsrc[0] || is_unsupported_img_ext(dsrc))
+                        dsrc = dom_attr_get(doc, (int)i, "data-original");
+                    if (!dsrc || !dsrc[0] || is_unsupported_img_ext(dsrc))
+                        dsrc = dom_attr_get(doc, (int)i, "data-lazy-src");
+                    if (dsrc && dsrc[0] && !is_unsupported_img_ext(dsrc)) src = dsrc;
                 }
-            }
-            if ((!src || !src[0] || is_unsupported_img_ext(src)) &&
-                nd->parent > 0 && doc->nodes[nd->parent].tag == TAG_PICTURE) {
-                for (int sc = doc->nodes[nd->parent].first_child; sc >= 0; sc = doc->nodes[sc].next_sib) {
-                    if (doc->nodes[sc].type != DOM_ELEMENT || doc->nodes[sc].tag != TAG_SOURCE) continue;
-                    const char *stp = dom_attr_get(doc, sc, "type");
-                    if (stp && (br_contains_ci(stp, "webp") || br_contains_ci(stp, "avif") || br_contains_ci(stp, "svg")))
-                        continue;
-                    const char *sss = dom_attr_get(doc, sc, "srcset");
-                    if (!sss || !sss[0]) sss = dom_attr_get(doc, sc, "data-srcset");
-                    if (pick_srcset_raster_url(sss, ss_cand, sizeof(ss_cand))) {
-                        src = ss_cand;
-                        break;
+                char ss_cand[WEB_URL_MAX];
+                const char *ss = dom_attr_get(doc, (int)i, "srcset");
+                if (!ss || !ss[0]) ss = dom_attr_get(doc, (int)i, "data-srcset");
+                if (ss && ss[0]) {
+                    int has_w = 0;
+                    if (pick_srcset_raster_url_ex(ss, ss_cand, sizeof(ss_cand), &has_w)) {
+                        if (!src || !src[0] || is_unsupported_img_ext(src) || has_w)
+                            src = ss_cand;
                     }
                 }
-            }
-            if (!src || !src[0] || is_unsupported_img_ext(src)) continue;
+                if ((!src || !src[0] || is_unsupported_img_ext(src)) &&
+                    nd->parent > 0 && doc->nodes[nd->parent].tag == TAG_PICTURE) {
+                    for (int sc = doc->nodes[nd->parent].first_child; sc >= 0; sc = doc->nodes[sc].next_sib) {
+                        if (doc->nodes[sc].type != DOM_ELEMENT || doc->nodes[sc].tag != TAG_SOURCE) continue;
+                        const char *stp = dom_attr_get(doc, sc, "type");
+                        if (stp && (br_contains_ci(stp, "webp") || br_contains_ci(stp, "avif") || br_contains_ci(stp, "svg")))
+                            continue;
+                        const char *sss = dom_attr_get(doc, sc, "srcset");
+                        if (!sss || !sss[0]) sss = dom_attr_get(doc, sc, "data-srcset");
+                        if (pick_srcset_raster_url(sss, ss_cand, sizeof(ss_cand))) {
+                            src = ss_cand;
+                            break;
+                        }
+                    }
+                }
+                if (!src || !src[0] || is_unsupported_img_ext(src)) continue;
 
-            char iurl[WEB_URL_MAX];
-            if (!web_url_resolve(doc->base_url, src, iurl, sizeof(iurl))) continue;
-            if (is_tracker_or_ad_url(iurl)) continue;
-            if (!orig_src || !br_eq_ci(orig_src, iurl)) {
-                u32 saved_gen = doc->dirty_gen;
-                dom_attr_set(doc, (int)i, "src", iurl);
-                doc->dirty_gen = saved_gen;
-            }
-            int slot = css_image_find_or_queue(ls, iurl);
-            if (slot < 0) continue;
-            struct web_image_slot *im = css_image_get(ls, slot);
-            if (!im || im->state != 1) continue;
+                char iurl[WEB_URL_MAX];
+                if (!web_url_resolve(doc->base_url, src, iurl, sizeof(iurl))) continue;
+                if (is_tracker_or_ad_url(iurl)) continue;
+                if (!orig_src || !br_eq_ci(orig_src, iurl)) {
+                    u32 saved_gen = doc->dirty_gen;
+                    dom_attr_set(doc, (int)i, "src", iurl);
+                    doc->dirty_gen = saved_gen;
+                }
+                int slot = css_image_find_or_queue(ls, iurl);
+                if (slot < 0) continue;
+                struct web_image_slot *im = css_image_get(ls, slot);
+                if (!im || im->state != 1) continue;
 
-            show_loading_stage(bs, "Loading image", iurl);
-            struct web_request ireq; struct web_response iresp;
-            u8 *p = (u8 *)&ireq; for (u32 k = 0; k < sizeof(ireq); k++) p[k] = 0;
-            ireq.url = iurl; ireq.referer = bs->cur_url;
-            ireq.accept = "image/png,image/jpeg,image/svg+xml,image/gif,image/*;q=0.8";
-            ireq.dest = "image";
-            ireq.max_bytes = 1024 * 1024;
-            ireq.check_cert = bs->check_cert;
-            if (web_fetch(&ireq, &iresp) && iresp.status >= 200 && iresp.status < 400 && iresp.data && iresp.len > 16) {
-                int drc = css_image_decode_into_slot(ls, slot, iresp.data, iresp.len, 720, 420);
-                if (drc > 0) img_loaded++;
-                else if (drc < 0) break; /* pixel pool full: skip downloading remaining images */
-            } else {
-                im->state = 3;
+                show_loading_stage(bs, "Loading image", iurl);
+                struct web_request ireq; struct web_response iresp;
+                u8 *p = (u8 *)&ireq; for (u32 k = 0; k < sizeof(ireq); k++) p[k] = 0;
+                ireq.url = iurl; ireq.referer = bs->cur_url;
+                ireq.accept = "image/png,image/jpeg,image/svg+xml,image/gif,image/*;q=0.8";
+                ireq.dest = "image";
+                ireq.max_bytes = 1024 * 1024;
+                ireq.check_cert = bs->check_cert;
+                int iok = web_fetch(&ireq, &iresp);
+                timing_mark(bs, iresp.from_cache ? "  image from the cache, bytes" : "  image fetched, bytes", 0,
+                            iok ? iresp.len : 0);
+                if (iok && iresp.status >= 200 && iresp.status < 400 && iresp.data && iresp.len > 16) {
+                    extern u32 image_hw_jpegs;  /* (css_layout.c: JPEGs the video engine decoded; why not) */
+                    extern const char *image_hw_why;
+                    u32 hw_before = image_hw_jpegs;
+                    int drc = css_image_decode_into_slot(ls, slot, iresp.data, iresp.len, 720, 420);
+                    timing_mark(bs, image_hw_jpegs != hw_before ? "  image decoded by the video engine" :
+                                    image_hw_why ? "  image decoded by the CPU -- the engine:" : "  image decoded",
+                                image_hw_jpegs == hw_before ? image_hw_why : 0, 0);
+                    if (drc > 0) {
+                        img_loaded++;
+                        pass_loaded++;
+                    } else if (drc < 0) {
+                        pool_full = 1; /* pixel pool full: skip downloading remaining images */
+                        break;
+                    }
+                } else {
+                    im->state = 3;
+                }
+            }
+            if (pass == 0 && pass_loaded && !bs->cancel_load) {
+                bs->doc_h = css_layout_document(ls, doc, viewport_w(), viewport_h(bs), bs->reader_mode);
+                bs->last_dom_gen = doc->dirty_gen;
+                render_browser_ui(bs);
+                timing_mark(bs, "page drawn with the images in view", 0, (u32)pass_loaded);
             }
         }
         image_poll = 0;
     }
 
     /* 5. Final Layout */
+    timing_mark(bs, "images done; layout", 0, 0);
     bs->doc_h = css_layout_document(ls, doc, viewport_w(), viewport_h(bs), bs->reader_mode);
+    timing_mark(bs, "layout done; height", 0, (u32)bs->doc_h);
+    bs->timing_paint = 1;
     bs->last_dom_gen = doc->dirty_gen;
     bs->scroll_x = 0;
     bs->scroll_y = restore_scroll_y;
@@ -1241,6 +1597,31 @@ static void load_page(struct browser_state *bs, const char *target_url,
         bs->hist_pos = bs->hist_count - 1;
     }
 
+    /* A page with text that shows none of it waits for its JavaScript application (wykop.pl: its CSS hides
+       the server's copy of the page, its script removes it; the application itself is far beyond this
+       browser): the page again in Reader Mode, without JavaScript, while the browser stays on this site */
+    if (fetch_ok && !bs->reader_mode && !bs->no_auto_reader && !bs->cancel_load && bs->parsed_text >= 1500 &&
+        (!method || br_eq_ci(method, "GET"))) {
+        u32 shown = page_text_chars(ls, doc, 1);
+        if (shown < 100) {
+            uprintf("[browser] %s: %u characters of text, %u shown -- the page waits for its JavaScript "
+                    "application: Reader Mode, without JavaScript, on this site (R: the page as it is)\n",
+                    bs->cur_url, bs->parsed_text, shown);
+            char again[WEB_URL_MAX];
+            br_copy(again, bs->cur_url, sizeof(again));
+            web_url_host(again, bs->auto_reader_host, sizeof(bs->auto_reader_host));
+            bs->auto_js_was = bs->js_enabled;
+            bs->js_enabled = 0;
+            bs->reader_mode = 1;
+            net_command(0);
+            load_page(bs, again, "GET", 0, 0, 0, 0);
+            usnprintf(bs->status_msg, sizeof(bs->status_msg),
+                      "Reader Mode: this page shows nothing until its JavaScript app runs (R: as it is)");
+            bs->status_dirty = 1;
+            return;
+        }
+    }
+
     if (fetch_ok) {
         usnprintf(bs->status_msg, sizeof(bs->status_msg),
                   "%d %s  |  %s  |  %u.%02u s  |  %u KB%s",
@@ -1254,9 +1635,10 @@ static void load_page(struct browser_state *bs, const char *target_url,
         usnprintf(bs->status_msg, sizeof(bs->status_msg), "Failed: %s",
                   resp.why[0] ? resp.why : "network error");
     }
-    uprintf("[browser] %s -> %d (%u bytes, %u ms%s%s)\n",
+    uprintf("[browser] %s -> %d (%u bytes, %u ms%s%s%s%s)\n",
             bs->cur_url, bs->http_status, bs->page_bytes, bs->load_ms,
-            resp.tls_summary[0] ? ", " : "", resp.tls_summary);
+            resp.tls_summary[0] ? ", " : "", resp.tls_summary,
+            !fetch_ok && resp.why[0] ? ": " : "", !fetch_ok ? resp.why : "");
 
     /* If user pressed Esc to abort slow subresources, consume trailing key repeat so browser stays open */
     if (bs->cancel_load) {
@@ -1629,7 +2011,17 @@ static void paint_status_bar_buf(struct browser_state *bs, struct render_surface
     font_draw_utf8(sf, SCREEN_W - rw - 10, sy + 4, right_s, rlen, 13, 0, 0, 0, CSS_RGB(148, 163, 184));
 }
 
+static void render_browser_ui_inner(struct browser_state *bs);
 static void render_browser_ui(struct browser_state *bs)
+{
+    render_browser_ui_inner(bs);
+    if (bs->timing_paint) {
+        bs->timing_paint = 0;
+        timing_mark(bs, "first picture drawn", 0, 0);
+    }
+}
+
+static void render_browser_ui_inner(struct browser_state *bs)
 {
     struct dom_doc *doc = dom_arena();
     struct layout_state *ls = css_layout_arena();
@@ -1954,7 +2346,7 @@ static void process_mouse_state(struct browser_state *bs)
                 bs->url_caret = bs->url_len;
                 bs->ui_dirty = 1;
             } else if (x >= 1090 && x < 1128) {
-                bs->reader_mode ^= 1;
+                reader_toggled_by_user(bs);
                 load_page(bs, bs->cur_url, "GET", 0, 0, 0, 0);
             } else if (x >= 1132 && x < 1166) {
                 toggle_bookmark(bs);
@@ -2055,7 +2447,7 @@ static void handle_special_key(struct browser_state *bs, int key_kind)
     int max_sy = bs->doc_h > vp_h ? bs->doc_h - vp_h : 0;
 
     if (key_kind == 15) { load_page(bs, bs->cur_url, "GET", 0, 0, 0, bs->scroll_y); return; }
-    if (key_kind == 19) { bs->reader_mode ^= 1; load_page(bs, bs->cur_url, "GET", 0, 0, 0, 0); return; }
+    if (key_kind == 19) { reader_toggled_by_user(bs); load_page(bs, bs->cur_url, "GET", 0, 0, 0, 0); return; }
     if (key_kind == 24) {
         bs->console_open ^= 1;
         bs->edit_mode = bs->console_open ? EDIT_JS_REPL : EDIT_NONE;
@@ -2535,6 +2927,8 @@ int browser_open(const char *url_or_path, u32 max_frames, const char *script)
 {
     struct browser_state *bs = br_state();
     ensure_browser_init(bs);
+    /* (each run: web_fetch's state starts empty after a restart or a netload, the browser's may not) */
+    web_fetch_set_cache((void *)KSEG0(BROWSER_STATE_PHYS + BROWSER_CACHE_OFFSET), BROWSER_CACHE_SIZE);
 
     bs->quit_requested = 0;
     bs->esc_state = 0;
@@ -2655,6 +3049,16 @@ int browser_open(const char *url_or_path, u32 max_frames, const char *script)
             bs->pending_nav = 0;
             load_page(bs, next_u, "GET", 0, 0, 1, 0);
         }
+        if (bs->reload_page && !bs->pending_nav) {
+            char again_u[WEB_URL_MAX];
+            br_copy(again_u, bs->cur_url, sizeof(again_u));
+            bs->reload_page = 0;
+            char msg[sizeof(bs->status_msg)];
+            br_copy(msg, bs->status_msg, sizeof(msg));
+            load_page(bs, again_u, "GET", 0, 0, 0, bs->scroll_y);
+            br_copy(bs->status_msg, msg, sizeof(bs->status_msg));     /* (what the video did, still said) */
+            bs->status_dirty = 1;
+        }
         if (bs->quit_requested) break;
 
         /* 4. Render when dirty (sub-ms USB mouse pumping inside paint + 16-row strip blits) */
@@ -2734,8 +3138,17 @@ void cmd_browser(int argc, char **argv)
     struct browser_state *bs = br_state();
     ensure_browser_init(bs);
 
+    /* each run starts from the defaults: its options are for it alone (a '--no-js' once had kept JavaScript
+       off in every later 'browser' until a '--js') */
     bs->reader_mode = 0;
     bs->console_open = 0;
+    bs->js_enabled = 1;
+    bs->img_enabled = 1;
+    bs->check_cert = 1;
+    bs->auto_reader_host[0] = 0;
+    bs->no_auto_reader = 0;
+    bs->timing = 0;
+    bs->reload_page = 0;
     bs->osk_open = 0;
 
     u32 frames = 0;
@@ -2757,7 +3170,10 @@ void cmd_browser(int argc, char **argv)
                     "  --no-img / --img     disable or enable inline image loading\n"
                     "  --reader             open in clean Reader Mode\n"
                     "  --console            open with JavaScript DevTools Console visible\n"
-                    "Built-in pages: about:home, about:demo, about:bookmarks, about:help\n", argv[0]);
+                    "  --invidious <host>   the Invidious server YouTube links go to (now %s)\n"
+                    "  --timing             each page load's stages and their times on the console\n"
+                    "Built-in pages: about:home, about:demo, about:bookmarks, about:help\n", argv[0],
+                    web_video_site());
             return;
         }
         if (br_eq_ci(a, "-s")) { stay_on_tv = 1; continue; }
@@ -2769,6 +3185,12 @@ void cmd_browser(int argc, char **argv)
         if (br_eq_ci(a, "--img"))      { bs->img_enabled = 1; continue; }
         if (br_eq_ci(a, "--reader"))   { bs->reader_mode = 1; continue; }
         if (br_eq_ci(a, "--console"))  { bs->console_open = 1; continue; }
+        if (br_eq_ci(a, "--timing"))   { bs->timing = 1; continue; }
+        if (br_eq_ci(a, "--invidious") && i + 1 < argc) {
+            web_video_site_set(argv[++i]);
+            uprintf("[browser] YouTube links go to %s\n", web_video_site());
+            continue;
+        }
         if (br_eq_ci(a, "-f") && i + 1 < argc) {
             if (!parse_u32_simple(argv[++i], &frames)) {
                 uprintf("browser: invalid -f frame count\n");

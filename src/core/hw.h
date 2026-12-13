@@ -357,6 +357,9 @@ int ftp_disk_busy(void);                /* a file moves (disk.c's reader / write
 #define SMB_RAM_SIZE     0x00200000u
 /* (amiga.h's AMIGA_RAM_PHYS, 0x00B00000: the Amiga's chip, slow, Kickstart and extension memory, 512 KB each,
    2 MB to 0x00D00000) */
+#define TCP_BUF_PHYS     0x00D00000u      /* tcp.c: each connection's send and receive buffers (896 KB, to
+                                             0x00DE0000): out of the program's .bss, whose 8 MB up to the stack
+                                             were full -- the rest of 0x00D00000..0x00F00000 is free */
 const char *smb_poll(void);             /* net_poll (the main loop only): a line to show, or 0 */
 void smb_status(void);                  /* 'netstat' */
 int smb_disk_busy(void);                /* a file is being written (disk.c's writer is the SMB server's now; its
@@ -475,6 +478,8 @@ void tcp_close(int c);                  /* the same, and the connection is given
 void tcp_abort(int c);                  /* RST, given up */
 void tcp_peer(int c, u8 ip[4], u16 *port);
 void tcp_list(void);                    /* 'netstat' */
+void tcp_set_window(u32 bytes);         /* the most the receive window offers ('netstat window <bytes>') */
+u32 tcp_window_max(void);
 
 /* net.c: wget, the telnet console (port 23), network loading (port 6464), NTP time */
 void net_udp_input(const u8 *src, u16 sport, u16 dport, const u8 *data, int len);   /* eth.c */
@@ -499,11 +504,24 @@ int tls_begin(int c, const char *host, int check);     /* the handshake (check: 
 int tls_begin_quiet(int c, const char *host, int check, int quiet);
 int tls_write(const void *data, int n); /* all of it: n, -1 (said why) */
 int tls_read(u8 *buf, int max);         /* bytes, 0 the end, -1 (tls_why) */
+int tls_read_nowait(u8 *buf, int max);  /* the same without waiting (whole records only): -2 none yet */
+void tls_set_idle(u32 ms);              /* how long a read waits for data (0: the default, 8 s) */
 int tls_available(void);                /* decrypted bytes already buffered in BearSSL */
 int tls_last_error(void);               /* BearSSL's BR_ERR_* code (0: OK) */
 const char *tls_why(void);
 const char *tls_info(void);             /* "TLS 1.2, ECDHE_RSA_WITH_AES_128_GCM_SHA256" */
 void tls_end(void);                     /* close_notify sent (not waited for); the connection stays the caller's */
+int (*tls_get_poll(void))(void);        /* the poll tls_set_poll set (to put back after borrowing it) */
+/* netstream.c: an http:// / https:// file read as a stream (the video player's network source): a Range GET
+   from the byte wanted, redirects followed, one connection at a time */
+int net_stream_is_url(const char *s);
+void net_stream_set_poll(int (*fn)(void));      /* waits' step: the network serviced, 1 = stop (0: Ctrl-C) */
+int net_stream_open(const char *url, u64 *size);        /* 0, -1 (said why); size 2^40 when not said */
+u64 net_stream_seek(u64 pos);           /* where reading goes on: pos or before it (read on), ~0 failed (said) */
+int net_stream_read(u8 *buf, u32 max, int wait);        /* bytes, 0 the end, -1 failed (said), -2 none yet
+                                                           (wait 0) */
+void net_stream_close(void);
+u32 net_stream_requests(void);          /* requests since the open (seeks, redirects not counted) */
 void cmd_date(int argc, char **argv);
 void cmd_netstat(int argc, char **argv);
 

@@ -611,6 +611,7 @@ static void cmd_jaguar(int argc, char **argv);
 static void cmd_pcfx(int argc, char **argv);
 static void cmd_n64(int argc, char **argv);
 static void cmd_browser_cli(int argc, char **argv);
+static void cmd_yt(int argc, char **argv);
 static void cmd_view(int argc, char **argv);
 static void cmd_rf(int argc, char **argv);
 static void cmd_history(int argc, char **argv);
@@ -1031,8 +1032,9 @@ static const struct command commands[] = {
     {"snd", "<init|beep|status|stop|vol>", "sound output (a prototype of the original firmware's driver: 48 kHz "
      "on HDMI -- after 'video init' -- and the SCART's L/R): init, beep [Hz] [ms] (a sine tone, then what the "
      "DMA did), status (the engine's registers, its DMA position and speed), stop, vol [0..100]", snd_command},
-    {"play", "[-n frames] [-x] [-k] [-v] [-1] <file>", "a video file (.ts, .mpg, .m2v, .264, .mp4, .mov: MPEG-2 / "
-     "MPEG-1 or H.264 video, MPEG audio -- an .mp4's sound, AAC, is not played) on the TV, decoded by the chip's own "
+    {"play", "[-n frames] [-x] [-k] [-v] [-1] <file | http(s)://url>", "a video file (on a disk or a web server; "
+     ".ts, .mpg, .m2v, .264, .mp4, .mov: MPEG-2 / "
+     "MPEG-1 or H.264 video, MPEG audio, an .mp4's AAC) on the TV, decoded by the chip's own "
      "MPEG-2 / H.264 decoders, its sound through 'snd': Esc, "
      "Ctrl-C, q or EXIT ends (-n: that many frames, -x: as fast as they decode, without sound, -k: the last picture "
      "stays on the TV, -v: every picture's (H.264: slice's) decoding said, -1: the picture's own size instead of the "
@@ -1080,10 +1082,12 @@ static const struct command commands[] = {
      "fonts, inline images, 2D canvas, ES6 JavaScript + DOM events + fetch; USB mouse, keyboard and IR remote; "
      "about:home, about:demo, about:bookmarks)", cmd_browser_cli},
     {"www", "[options] [url]", "alias for browser", cmd_browser_cli},
+    {"yt", "[-i server] [search words | -v video-id | url]", "YouTube in the browser, through an Invidious server "
+     "(plain HTML pages): a video plays on the box's player (H.264 360p, its AAC sound in mono)", cmd_yt},
     {"ntp", "[server]", "set the clock from an NTP server (pool.ntp.org; done once after DHCP too)", cmd_ntp},
     {"date", "", "the time of day: UTC and Polish (CET / CEST), once NTP set it", cmd_date},
-    {"netstat", "", "TCP: the ports listened on, the connections; the telnet console's client, the FTP server's",
-     cmd_netstat},
+    {"netstat", "[window [bytes]]", "TCP: the ports listened on, the connections; the telnet console's client, the "
+     "FTP server's (window: the most the receive window offers, 32768)", cmd_netstat},
     {"watchdog", "[test|off|on]", "the chip's watchdog: a demo stopped for 8 s restarts the box; "
      "test: stop feeding it (the box restarts)", cmd_watchdog},
     {"clear", "", "clear the terminal", cmd_clear},
@@ -2403,6 +2407,15 @@ static void cmd_pico8(int argc, char **argv)    { cmd_opt_basic(argc, argv, pico
 static void cmd_jaguar(int argc, char **argv)   { cmd_opt_basic(argc, argv, jaguar_play); }
 static void cmd_pcfx(int argc, char **argv)     { cmd_opt_basic(argc, argv, pcfx_play); }
 static void cmd_n64(int argc, char **argv)      { cmd_opt_basic(argc, argv, n64_play); }
+
+static void cmd_yt(int argc, char **argv)
+{
+    static char url[1024];
+    if (browser_youtube_url(argc, argv, url, sizeof(url)) < 0)
+        return;
+    char *bargv[3] = {argv[0], url, 0};
+    cmd_browser_cli(2, bargv);
+}
 
 static void cmd_browser_cli(int argc, char **argv)
 {

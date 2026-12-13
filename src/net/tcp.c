@@ -3,9 +3,11 @@
    the telnet console, netload, FTP, the web page).  Kept small and plain:
      - MSS 1460 offered (the peer's taken from its SYN, 536 without one), no
        window scaling, no SACK, no timestamps;
-     - in-order receive only: a segment that does not start at rcv_nxt is
-       dropped and answered with a duplicate ACK (the peer sends it again);
-       every segment with data is ACKed at once (no delayed ACK);
+     - a segment past rcv_nxt (one before it lost) is kept at its place in
+       the receive buffer (up to 8 such pieces a connection) and answered
+       with a duplicate ACK: the peer sends the lost one again, whose
+       arrival takes the kept ones too; every segment with data is ACKed at
+       once (no delayed ACK); 'netstat window <bytes>' caps the window;
      - a send buffer per connection: the bytes from snd_una on stay until
        ACKed; sent as far as the peer's window allows, in MSS pieces; after a
        time-out everything from snd_una is sent again (go-back-N), the timer
@@ -21,9 +23,13 @@
    eth.c's handle, everything else outside it.
    Measured on the box (RTL8153 behind two hubs): 2.5 MB/s from a PC on the
    LAN, 790 KB/s from a server 34 ms away; from one 118 ms away over a path
-   that lost packets only 31 KB/s -- every segment after a lost one is
-   dropped here and sent again a round trip later (an out-of-order queue
-   or SACK would be the cure). */
+   that lost packets only 31 KB/s -- every segment after a lost one was
+   dropped here then, and sent again a round trip later.  2026-12-13: the
+   USB adapter loses frames that come in a burst faster than the box reads
+   them (with a 32 KB window a third of a LAN transfer's segments, 12-29 %
+   of elektroda.pl's): with the out-of-order pieces kept, a 483 KB file
+   from the LAN in 0.28 s instead of 0.6-5 s, netload's 5 MB in 2 s
+   instead of 14-44. */
 #include "hw.h"
 
 #define CONNS        14              /* (telnet, FTP's two control and data, wget or netload, the web page's six, the
@@ -38,6 +44,7 @@
 #define TIME_WAIT_MS 2000
 #define LINGER_MS    10000              /* FIN_WAIT_2 without the peer's FIN: given up */
 #define BUSY_MS      200                /* data moved this recently: eth_poll keeps reading on every pass */
+#define OOO_RANGES   8                  /* out-of-order pieces kept a connection (take_data) */
 
 enum { CLOSED, SYN_SENT, SYN_RCVD, ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT };
 static const char *const state_names[] = {"CLOSED", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "FIN_WAIT_1",
@@ -63,13 +70,19 @@ struct conn {
     u64 timer;                          /* retransmission / TIME_WAIT / FIN_WAIT_2's end (0: off) */
     u64 heard, moved;                   /* the peer's last segment; data last moved */
     u32 sent, received;                 /* bytes, for netstat */
+    u32 ooo_n;                          /* segments kept out of order: their ranges [ooo_s, ooo_e) after rcv_nxt, */
+    u32 ooo_s[OOO_RANGES], ooo_e[OOO_RANGES];   /* in order, apart; their bytes in rbuf at their places */
 };
 static struct conn conns[CONNS];
-static u8 sbuf[CONNS][SEND_SIZE], rbuf[CONNS][RECV_SIZE];
+/* the send and receive buffers: in RAM of their own (hw.h's TCP_BUF_PHYS), not .bss -- their contents need no
+   zeroing (each connection's counts say what is in them) */
+#define sbuf ((u8 (*)[SEND_SIZE])KSEG0(TCP_BUF_PHYS))
+#define rbuf ((u8 (*)[RECV_SIZE])KSEG0(TCP_BUF_PHYS + CONNS * SEND_SIZE))
+typedef char tcp_bufs_fit[(TCP_BUF_PHYS + CONNS * (SEND_SIZE + RECV_SIZE) <= 0x00F00000u) ? 1 : -1];
 static u16 listening[LISTENS];
 static u16 next_port;
 static u8 frame[14 + 20 + 24 + MSS + 2];
-static u32 bad_sums, resets_sent, segs_in, segs_out, timeouts, dropped_ooo;
+static u32 bad_sums, resets_sent, segs_in, segs_out, timeouts, dropped_ooo, kept_ooo;
 
 static int before(u32 a, u32 b)         /* sequence numbers: a comes before b */
 {
@@ -170,9 +183,24 @@ static void emit(const u8 *ip, const u8 *mac, u16 lport, u16 rport, u32 seq, u32
     segs_out++;
 }
 
+/* the most the window offers (netstat window <bytes>): what a peer may send in one burst -- what the USB
+   Ethernet adapter must hold while the box is busy elsewhere */
+static u32 rwin_max = RECV_SIZE;
+
+void tcp_set_window(u32 bytes)
+{
+    rwin_max = bytes < MSS ? MSS : bytes > RECV_SIZE ? RECV_SIZE : bytes;
+}
+
+u32 tcp_window_max(void)
+{
+    return rwin_max;
+}
+
 static u32 window(const struct conn *c)
 {
-    return RECV_SIZE - c->r_len;
+    u32 room = RECV_SIZE - c->r_len;
+    return room < rwin_max ? room : rwin_max;
 }
 
 /* a segment of the connection: n bytes of its send buffer from `off` (bytes after s_seq) */
@@ -441,15 +469,81 @@ static void acked(struct conn *c, u32 ack, u64 now)
 }
 
 /* data in order into the receive buffer (as much as it holds), the FIN after it; 1 when an ACK is due */
+/* a received range [s, e) after rcv_nxt noted (merged with those it touches): 0, -1 no room for another */
+static int ooo_add(struct conn *c, u32 s, u32 e)
+{
+    u32 i = 0;
+    while (i < c->ooo_n && before(c->ooo_e[i], s))
+        i++;                                    /* (the first range that ends at or after s) */
+    if (i < c->ooo_n && !before(e, c->ooo_s[i])) {      /* touches it: one range, then the later ones it reaches */
+        if (before(s, c->ooo_s[i]))
+            c->ooo_s[i] = s;
+        if (before(c->ooo_e[i], e))
+            c->ooo_e[i] = e;
+        u32 k = i + 1;
+        while (k < c->ooo_n && !before(c->ooo_e[i], c->ooo_s[k])) {
+            if (before(c->ooo_e[i], c->ooo_e[k]))
+                c->ooo_e[i] = c->ooo_e[k];
+            k++;
+        }
+        u32 gone = k - (i + 1);
+        for (u32 j = i + 1; j + gone < c->ooo_n; j++) {
+            c->ooo_s[j] = c->ooo_s[j + gone];
+            c->ooo_e[j] = c->ooo_e[j + gone];
+        }
+        c->ooo_n -= gone;
+        return 0;
+    }
+    if (c->ooo_n >= OOO_RANGES)
+        return -1;
+    for (u32 j = c->ooo_n; j > i; j--) {
+        c->ooo_s[j] = c->ooo_s[j - 1];
+        c->ooo_e[j] = c->ooo_e[j - 1];
+    }
+    c->ooo_s[i] = s;
+    c->ooo_e[i] = e;
+    c->ooo_n++;
+    return 0;
+}
+
+/* a segment past rcv_nxt (one before it was lost): its bytes kept at their place in the receive buffer, the gap
+   ACKed again (the peer sends the lost one; its arrival takes these too) -- without this every segment after a
+   lost one was dropped and sent again a round trip later: the USB Ethernet adapter loses frames that come in a
+   burst (on the LAN a third of a 32 KB window's, from elektroda.pl's servers 12 %) */
+static void keep_ooo(struct conn *c, u32 seq, const u8 *data, int dlen)
+{
+    u32 off = seq - c->rcv_nxt, room = RECV_SIZE - c->r_len;
+    if (dlen <= 0 || (!c->held && c->fin_queued) || off >= room) {
+        dropped_ooo++;
+        return;
+    }
+    u32 n = (u32)dlen < room - off ? (u32)dlen : room - off;
+    if (ooo_add(c, seq, seq + n) < 0) {
+        dropped_ooo++;
+        return;
+    }
+    u8 *b = rbuf[index_of(c)];
+    u32 at = (c->r_head + c->r_len + off) % RECV_SIZE;
+    for (u32 i = 0; i < n; i++) {
+        b[at] = data[i];
+        at = (at + 1) % RECV_SIZE;
+    }
+    kept_ooo++;
+}
+
 static int take_data(struct conn *c, u32 seq, const u8 *data, int dlen, int fin, u64 now)
 {
     if (c->state != ESTABLISHED && c->state != FIN_WAIT_1 && c->state != FIN_WAIT_2)
         return dlen > 0 || fin;                 /* (after its FIN: nothing more taken, ACKed again) */
     if (seq != c->rcv_nxt) {
         u32 old = c->rcv_nxt - seq;             /* (unsigned: a segment 2^31 back must not make it negative) */
-        if (!before(seq, c->rcv_nxt) || old >= (u32)dlen + (u32)fin) {
+        if (!before(seq, c->rcv_nxt)) {
+            keep_ooo(c, seq, data, dlen);       /* (its FIN, if any, comes again: taken in order) */
+            return 1;                           /* a duplicate ACK */
+        }
+        if (old >= (u32)dlen + (u32)fin) {
             dropped_ooo++;
-            return 1;                           /* out of order, or all old: dropped, a duplicate ACK */
+            return 1;                           /* all old: a duplicate ACK */
         }
         if (old > (u32)dlen)
             old = (u32)dlen;
@@ -470,6 +564,20 @@ static int take_data(struct conn *c, u32 seq, const u8 *data, int dlen, int fin,
     }
     c->rcv_nxt += n;
     c->received += n;
+    /* the pieces kept out of order that this reaches: theirs too (their bytes are in place already) */
+    while (n && c->ooo_n && !before(c->rcv_nxt, c->ooo_s[0])) {
+        if (before(c->rcv_nxt, c->ooo_e[0])) {
+            u32 more = c->ooo_e[0] - c->rcv_nxt;
+            c->r_len += more;
+            c->rcv_nxt += more;
+            c->received += more;
+        }
+        for (u32 j = 1; j < c->ooo_n; j++) {
+            c->ooo_s[j - 1] = c->ooo_s[j];
+            c->ooo_e[j - 1] = c->ooo_e[j];
+        }
+        c->ooo_n--;
+    }
     if (n)
         c->moved = now;
     if (fin && n == (u32)dlen && !c->fin_got) {
@@ -770,7 +878,7 @@ int tcp_recv(int i, void *data, int max)
     }
     c->r_len -= n;
     u32 now_open = window(c);
-    if (c->state != CLOSED && now_open > c->r_wnd && now_open - c->r_wnd >= RECV_SIZE / 4) {
+    if (c->state != CLOSED && now_open > c->r_wnd && now_open - c->r_wnd >= rwin_max / 4) {
         c->ack_due = 1;
         if (!eth_inside())
             send_ack(c);
@@ -851,6 +959,7 @@ void tcp_list(void)
     }
     if (!n)
         uprintf("  no connections\n");
-    uprintf("  segments: %u in, %u out; %u time-outs (sent again), %u out of order or old (dropped), %u with a bad "
-            "checksum, %u resets sent\n", segs_in, segs_out, timeouts, dropped_ooo, bad_sums, resets_sent);
+    uprintf("  segments: %u in, %u out; %u time-outs (sent again), %u out of order or old (dropped), %u out of "
+            "order kept, %u with a bad checksum, %u resets sent\n", segs_in, segs_out, timeouts, dropped_ooo,
+            kept_ooo, bad_sums, resets_sent);
 }

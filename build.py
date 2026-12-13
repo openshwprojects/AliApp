@@ -67,8 +67,13 @@ DEMO_SOURCES = tuple("src/" + s for s in (
     "emulators/irem.c", "emulators/taito.c", "emulators/pico8.c", "emulators/jaguar.c", "emulators/pcfx.c",
     "emulators/n64.c", "browser/web_fetch.c", "browser/html_dom.c", "browser/css_layout.c",
     "browser/js_engine.c", "browser/browser.c", "core/prof.c", "browser/web_font.c",
-    "browser/svg_render.c"))
+    "browser/svg_render.c", "net/netstream.c", "media/aac.c"))
 BEARSSL = HERE / "third_party" / "bearssl"     # BearSSL 0.6's files a TLS client needs (its README.txt)
+PVAAC = HERE / "third_party" / "pvaac"         # PacketVideo's AAC decoder for the video player's sound (README.txt)
+# the decoder's own settings: plain AAC (no AAC_PLUS), its C++-style `__inline` helpers as C's static inline,
+# its `bool` from stdbool.h (C23 has it built in, older GCCs' C17 not), its export macros empty
+PVAAC_DEFINES = ["-include", "stdbool.h", "-D__inline=static inline", "-DOSCL_IMPORT_REF=", "-DOSCL_EXPORT_REF=",
+                 "-DOSCL_UNUSED_ARG(x)=(void)(x)"]
 # flags of single files after the common ones: the PlayStation player, whose rasterizer and GTE are the box's
 # busiest code, for the S3811's own CPU (a MIPS 24KEc: MIPS32 release 2's ext / ins / seb / seh, and the 24K's
 # pipeline for scheduling; its recompiler emits release-2 code already)
@@ -94,7 +99,10 @@ FILE_FLAGS = {"src/emulators/psx.c": ["-march=mips32r2", "-mtune=24kc"],
               "src/browser/css_layout.c": ["-march=mips32r2", "-mtune=24kc"],
               "src/browser/js_engine.c": ["-march=mips32r2", "-mtune=24kc"],
               "src/browser/web_font.c": ["-march=mips32r2", "-mtune=24kc"],
-              "src/browser/browser.c": ["-march=mips32r2", "-mtune=24kc"]}
+              "src/browser/browser.c": ["-march=mips32r2", "-mtune=24kc"],
+              # (the decoder's API header as a system header: its macros and type names, none of our warnings)
+              "src/media/aac.c": ["-isystem", str(PVAAC / "src"), "-isystem", str(PVAAC / "shim"),
+                                  "-DOSCL_IMPORT_REF=", "-DOSCL_EXPORT_REF="]}
 
 
 def _tree_digest(paths):
@@ -120,6 +128,38 @@ def build_bearssl(prefix, arch_flags, output):
              "-I" + str(BEARSSL / "shim"), "-I" + str(BEARSSL / "inc"), "-I" + str(BEARSSL / "src")]
     library = objects / "libbearssl.a"
     stamp = objects / "bearssl.stamp"
+    want_stamp = hashlib.sha256((prefix + "\0" + "\0".join(flags) + "\0" +
+                                 _tree_digest([*sources, *headers])).encode("utf-8")).hexdigest()
+    if library.exists() and stamp.exists() and stamp.read_text(encoding="utf-8").strip() == want_stamp:
+        return library
+
+    def compile_one(src):
+        obj = objects / (src.stem + ".o")
+        subprocess.run([prefix + "gcc", *flags, "-c", str(src), "-o", str(obj)], check=True, cwd=objects)
+        return src.stem + ".o"
+
+    workers = min(8, max(2, os.cpu_count() or 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        names = list(pool.map(compile_one, sources))
+    if library.exists():
+        library.unlink()
+    subprocess.run([prefix + "ar", "rcsD", str(library), *names], check=True, cwd=objects)
+    stamp.write_text(want_stamp + "\n", encoding="utf-8")
+    return library
+
+
+def build_pvaac(prefix, arch_flags, output):
+    """The AAC decoder's sources (pvaac/src/*.c, in name order) compiled into OUTPUT/pvaac/libpvaac.a (for the
+    S3811's MIPS32 release 2, -O2: it decodes while pictures are due); its path."""
+    objects = output / "pvaac"
+    objects.mkdir(parents=True, exist_ok=True)
+    sources = sorted(PVAAC.glob("src/*.c"), key=lambda p: p.name)
+    headers = sorted([*PVAAC.glob("src/*.h"), *PVAAC.glob("shim/*.h")], key=lambda p: p.relative_to(PVAAC).as_posix())
+    aac_arch = [f for f in arch_flags if not f.startswith("-march=") and f != "-Os"]
+    flags = [*aac_arch, "-march=mips32r2", "-mtune=24kc", "-O2", "-w", *PVAAC_DEFINES,
+             "-I" + str(PVAAC / "shim"), "-I" + str(PVAAC / "src")]
+    library = objects / "libpvaac.a"
+    stamp = objects / "pvaac.stamp"
     want_stamp = hashlib.sha256((prefix + "\0" + "\0".join(flags) + "\0" +
                                  _tree_digest([*sources, *headers])).encode("utf-8")).hexdigest()
     if library.exists() and stamp.exists() and stamp.read_text(encoding="utf-8").strip() == want_stamp:
@@ -180,6 +220,8 @@ def build(output, version="v1", cross_prefix=None, *, sources=("examples/app.c",
     if "src/net/tls.c" in sources:              # (wget's https://: BearSSL, its headers for tls.c)
         libraries.append(str(build_bearssl(prefix, arch_flags, output)))
         flags += ["-I" + str(BEARSSL / "shim"), "-I" + str(BEARSSL / "inc")]
+    if "src/media/aac.c" in sources:            # (the video player's AAC sound)
+        libraries.append(str(build_pvaac(prefix, arch_flags, output)))
     for name, value in (defines or {}).items():
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name):
             raise ValueError(f"invalid define name {name!r}")

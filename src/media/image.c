@@ -436,6 +436,11 @@ static const char *inflate_run(struct inflate *z, struct huff *lit, struct huff 
         if (last < 0 || type < 0)
             FAIL("its compressed data ends early");
         if (type == 0) {
+            /* (a stored block starts at the next byte: the bits left of this one go, but the whole bytes the
+               decoder's look-ahead had already taken -- refill24 takes up to three -- are the block's: given
+               back. Dropping them broke every gzip a web server flushes on the way (an empty stored block per
+               flush): onet.pl unpacked to 80 KB of garbage) */
+            z->in -= z->nbits >> 3;
             z->bits = 0;
             z->nbits = 0;
             if (z->end - z->in < 4)

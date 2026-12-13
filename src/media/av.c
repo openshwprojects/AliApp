@@ -81,6 +81,7 @@
 #include "avc.h"
 #include "mp2.h"
 #include "snd.h"
+#include "aac.h"
 
 #define VE_BASE         0xB8004200u
 #define VE(o)           REG32(VE_BASE + (o))
@@ -431,7 +432,7 @@ static int free_frame(void)
 static struct {
     u32 pictures, types[5], skipped, errors, timeouts, slowest_us, total_us, last_status, last_mbs, last_err,
         last_pos, last_offset, last_bits, shown, late, audio_frames, audio_bad, audio_samples, audio_dropped,
-        bytes_read, packets, cc_errors;
+        bytes_read, packets, cc_errors, aac_us, aac_slowest_us;
 } st;
 static int ve_ready;
 
@@ -1165,6 +1166,23 @@ static struct {
     u32 buf_len;
 } mp4;
 
+/* the .mp4's AAC track: indexed beside the video's (its tables after the video's at AV_INDEX_PHYS), its samples
+   read in the file's order with the video's when its sound plays -- each into aes after its 2-byte length */
+static struct {
+    int found;                          /* the index has one, its set-up and tables kept */
+    int on, done;                       /* its samples are read (the sound plays); none left */
+    u32 samples, chunks, nstsc, same_size, co64;
+    const u8 *stsz, *stco, *stsc;
+    u32 i, chunk, chunk_left, stsc_at;  /* the next sample; the chunk read, its samples to come, its stsc entry */
+    u64 at;                             /* the file's next byte of the sample being read */
+    u32 left, got;                      /* that sample's bytes still to come, those in frame[] */
+    u32 asc_n;
+    u8 asc[64];                         /* its AudioSpecificConfig (the esds' DecoderSpecificInfo) */
+    u8 frame[4096];                     /* (an AAC frame: 768 bytes a channel at most) */
+} mp4a;
+static u32 aac_rate;                    /* the sound is AAC (aac.c set up) at this rate: 0 not */
+static int pictures_on;                 /* the first picture is shown: the sound may start */
+
 /* the box at *p (before end): its type, its contents [*body, *body + *n); *p past it: 1, 0 none (or damaged) */
 static int box_next(const u8 **p, const u8 *end, u32 *type, const u8 **body, u32 *n)
 {
@@ -1266,12 +1284,56 @@ static const char *sound_name(u32 type, const u8 *e, u32 n)
            oti == 0xA5 ? "AC-3" : oti == 0xA6 ? "E-AC-3" : "mp4a, of another kind";
 }
 
+/* an mp4a's AAC set-up: its esds' DecoderSpecificInfo (the AudioSpecificConfig) into asc (64 bytes at most):
+   1, 0 not AAC (or none) -- the walk sound_name makes */
+static int esds_aac(const u8 *e, u32 n, u8 *asc, u32 *asc_n)
+{
+    if (n < 28)
+        return 0;
+    u32 skip = 28 + (be16(e + 8) == 1 ? 16 : be16(e + 8) == 2 ? 36 : 0), len = 0, wn = 0;
+    const u8 *es = skip < n ? box_find(e + skip, n - skip, FOURCC('e', 's', 'd', 's'), &len) : 0;
+    if (!es && skip < n)
+        es = box_find(box_find(e + skip, n - skip, FOURCC('w', 'a', 'v', 'e'), &wn), wn, FOURCC('e', 's', 'd', 's'),
+                      &len);
+    if (!es || len <= 7)
+        return 0;
+    const u8 *end = es + len, *d = descriptor(es + 4, end, 3);
+    if (!d || d + 3 >= end)
+        return 0;
+    u32 f = d[2];
+    d += 3 + (f & 0x80 ? 2 : 0);
+    if ((f & 0x40) && d < end)
+        d += 1 + *d;
+    d += f & 0x20 ? 2 : 0;
+    d = descriptor(d, end, 4);          /* DecoderConfigDescriptor: object type, stream type, buffer size, the bit
+                                           rates (13 bytes), then DecoderSpecificInfo (5) */
+    if (!d || d + 14 >= end || (*d != 0x40 && (*d < 0x66 || *d > 0x68)) || d[13] != 5)
+        return 0;
+    d += 14;
+    u32 size = 0;
+    for (int i = 0; i < 4 && d < end; i++) {
+        u32 b = *d++;
+        size = size << 7 | (b & 0x7F);
+        if (!(b & 0x80))
+            break;
+    }
+    if (!size || d + size > end)
+        return 0;
+    *asc_n = size < 64 ? size : 64;
+    copy(asc, d, *asc_n);
+    return 1;
+}
+
+static u64 src_seek(u64 pos);
+static int stop_seen;                   /* (below: a stop key was read -- a network read it ended is no failure) */
+static int src_read(u8 *buf, u32 max, int wait);
+
 /* the piece of the file holding byte `pos` into chunk[] (a seek first when the reader is not just before it):
-   0, -1 (said) */
-static int mp4_fill(u64 pos)
+   0, -1 (said), -2 a network file's bytes not here yet (wait 0: try again later) */
+static int mp4_fill(u64 pos, int wait)
 {
     if (pos < mp4.rd_pos || pos >= mp4.rd_pos + sizeof(chunk)) {
-        u64 got = disk_stream_seek(pos);
+        u64 got = src_seek(pos);
         if (got > pos) {
             uprintf("play: seeking in the file failed\n");
             return -1;
@@ -1279,9 +1341,12 @@ static int mp4_fill(u64 pos)
         mp4.rd_pos = got;
     }
     for (;;) {
-        int n = disk_stream_read(chunk, sizeof(chunk));
+        int n = src_read(chunk, sizeof(chunk), wait);
+        if (n == -2)
+            return -2;
         if (n <= 0) {
-            uprintf(n < 0 ? "play: reading the file failed\n" : "play: the file ends before its samples do\n");
+            if (!stop_seen)
+                uprintf(n < 0 ? "play: reading the file failed\n" : "play: the file ends before its samples do\n");
             return -1;
         }
         st.bytes_read += (u32)n;
@@ -1297,7 +1362,7 @@ static int mp4_fill(u64 pos)
 static int mp4_read(u64 pos, u8 *to, u32 n)
 {
     while (n) {
-        if ((pos < mp4.buf_pos || pos >= mp4.buf_pos + mp4.buf_len) && mp4_fill(pos) < 0)
+        if ((pos < mp4.buf_pos || pos >= mp4.buf_pos + mp4.buf_len) && mp4_fill(pos, 1) < 0)
             return -1;
         u32 off = (u32)(pos - mp4.buf_pos), k = mp4.buf_len - off < n ? mp4.buf_len - off : n;
         copy(to, chunk + off, k);
@@ -1312,8 +1377,9 @@ static int mp4_read(u64 pos, u8 *to, u32 n)
    (to *avcc, *avcc_n bytes), its frame rate; the sound named: 0, -1 not played (said) */
 static int mp4_index(const u8 *m, u32 n, const u8 **avcc, u32 *avcc_n)
 {
-    const u8 *p = m, *trak, *stbl = 0, *mdhd = 0;
-    u32 type, len, stbl_n = 0, track = 0, video = 0, other = 0;
+    const u8 *p = m, *trak, *stbl = 0, *mdhd = 0, *a_stbl = 0;
+    u32 type, len, stbl_n = 0, track = 0, video = 0, other = 0, a_track = 0, a_stbl_n = 0;
+    mp4a.found = 0;
     const char *sound = 0;
     char cc[5];
     while (box_next(&p, m + n, &type, &trak, &len)) {
@@ -1332,6 +1398,12 @@ static int mp4_index(const u8 *m, u32 n, const u8 **avcc, u32 *avcc_n)
         u32 handler = be32(hdlr + 8), entry = be32(stsd + 12);  /* (the first sample entry's type) */
         if (handler == FOURCC('s', 'o', 'u', 'n') && !sound)
             sound = sound_name(entry, stsd + 16, be32(stsd + 8) - 8);
+        if (handler == FOURCC('s', 'o', 'u', 'n') && !a_track && entry == FOURCC('m', 'p', '4', 'a') &&
+            esds_aac(stsd + 16, be32(stsd + 8) - 8, mp4a.asc, &mp4a.asc_n)) {
+            a_track = track;
+            a_stbl = st;
+            a_stbl_n = bn;
+        }
         if (handler != FOURCC('v', 'i', 'd', 'e') || video)
             continue;
         if (entry != FOURCC('a', 'v', 'c', '1') && entry != FOURCC('a', 'v', 'c', '3')) {
@@ -1410,13 +1482,42 @@ static int mp4_index(const u8 *m, u32 n, const u8 **avcc, u32 *avcc_n)
     mp4.stsz = x;
     mp4.stsc = x + zb;
     mp4.stco = x + zb + cb;
+    if (a_track) {                      /* the AAC track's tables after the video's (when they fit) */
+        u32 an_z, an_c, an_o;
+        const u8 *az = box_find(a_stbl, a_stbl_n, FOURCC('s', 't', 's', 'z'), &an_z);
+        const u8 *ac = box_find(a_stbl, a_stbl_n, FOURCC('s', 't', 's', 'c'), &an_c);
+        const u8 *ao = box_find(a_stbl, a_stbl_n, FOURCC('s', 't', 'c', 'o'), &an_o);
+        mp4a.co64 = !ao;
+        if (!ao)
+            ao = box_find(a_stbl, a_stbl_n, FOURCC('c', 'o', '6', '4'), &an_o);
+        if (az && ac && ao && an_z >= 12 && an_c >= 8 && an_o >= 8) {
+            mp4a.same_size = be32(az + 4);
+            mp4a.samples = be32(az + 8);
+            mp4a.nstsc = be32(ac + 4);
+            mp4a.chunks = be32(ao + 4);
+            u32 azb = mp4a.same_size ? 0 : 4 * mp4a.samples, acb = 12 * mp4a.nstsc,
+                aob = (mp4a.co64 ? 8 : 4) * mp4a.chunks, at = zb + cb + ob;
+            if (mp4a.samples && mp4a.nstsc && mp4a.chunks && an_z >= 12 + azb && an_c >= 8 + acb &&
+                an_o >= 8 + aob && be32(ac + 8) == 1 && at + azb + acb + aob <= AV_INDEX_SIZE) {
+                copy(x + at, az + 12, azb);
+                copy(x + at + azb, ac + 8, acb);
+                copy(x + at + azb + acb, ao + 8, aob);
+                mp4a.stsz = x + at;
+                mp4a.stsc = x + at + azb;
+                mp4a.stco = x + at + azb + acb;
+                mp4a.found = 1;
+            }
+        }
+    }
     u32 fps = mp4.tick ? (mp4.scale / mp4.tick) * 100 + (mp4.scale % mp4.tick) * 100 / mp4.tick : 0;
     uprintf("mp4: video track %u: H.264, %u frames, ", video, mp4.samples);
     if (fps)
         uprintf("%u.%02u frames/s", fps / 100, fps % 100);
     else
         uprintf("its frame rate not said");
-    if (sound)
+    if (mp4a.found)
+        uprintf("; sound: AAC, track %u, %u frames\n", a_track, mp4a.samples);
+    else if (sound)
         uprintf("; sound: %s, not played\n", sound);
     else
         uprintf("; no sound\n");
@@ -1499,6 +1600,10 @@ static int mp4_open(u64 size, u32 got)
     mp4.i = 0;
     mp4.chunk = ~0u;                    /* (the first chunk is the next) */
     mp4.chunk_left = mp4.stsc_at = mp4.left = 0;
+    mp4a.i = 0;
+    mp4a.chunk = ~0u;
+    mp4a.chunk_left = mp4a.stsc_at = mp4a.left = mp4a.got = 0;
+    mp4a.on = mp4a.done = 0;            /* (av_play turns it on when the sound plays) */
     return 0;
 }
 
@@ -1520,6 +1625,44 @@ static int mp4_sample(void)
     mp4.chunk_left--;
     mp4.nal_left = mp4.len_acc = mp4.len_have = 0;  /* (a sample starts with a length field) */
     return 0;
+}
+
+/* the AAC track's next sample's place and size (mp4a.at, mp4a.left): 0, -1 none left */
+static int mp4a_sample(void)
+{
+    if (mp4a.i >= mp4a.samples)
+        return -1;
+    while (!mp4a.chunk_left) {
+        if (++mp4a.chunk >= mp4a.chunks)
+            return -1;
+        while (mp4a.stsc_at + 1 < mp4a.nstsc && be32(mp4a.stsc + 12 * (mp4a.stsc_at + 1)) <= mp4a.chunk + 1)
+            mp4a.stsc_at++;
+        mp4a.chunk_left = be32(mp4a.stsc + 12 * mp4a.stsc_at + 4);
+        mp4a.at = mp4a.co64 ? be64(mp4a.stco + 8 * mp4a.chunk) : be32(mp4a.stco + 4 * mp4a.chunk);
+    }
+    mp4a.left = mp4a.same_size ? mp4a.same_size : be32(mp4a.stsz + 4 * mp4a.i);
+    mp4a.i++;
+    mp4a.chunk_left--;
+    mp4a.got = 0;
+    return 0;
+}
+
+/* an AAC frame (mp4a.frame, mp4a.got bytes) to aes after its 2-byte length, both or neither */
+static void put_aac_frame(void)
+{
+    u32 n = mp4a.got;
+    if (n > sizeof(mp4a.frame)) {       /* (bigger than an AAC frame can be: damaged) */
+        st.audio_bad++;
+        return;
+    }
+    if (fifo_room(&aes, 2 + n) < 0) {
+        st.audio_dropped += n;          /* (sound far ahead of the picture: dropped) */
+        return;
+    }
+    aes.buf[aes.wr] = (u8)n;
+    aes.buf[aes.wr + 1] = (u8)(n >> 8);
+    copy(aes.buf + aes.wr + 2, mp4a.frame, n);
+    aes.wr += 2 + n;
 }
 
 /* a piece of a sample to ves: each NAL unit's length field becomes a start code */
@@ -1545,30 +1688,58 @@ static void mp4_nals(const u8 *p, u32 n)
     }
 }
 
-/* feed()'s for an .mp4: the video samples' next bytes (a piece of the file read at most): 1, 0 the end */
+/* feed()'s for an .mp4: the next samples' bytes in the file's order (a piece of the file read at most) -- the
+   video's to ves, the AAC track's (while its sound plays) to aes: 1, 0 the end (the video's) */
 static int mp4_feed(void)
 {
     if (!mp4.left && mp4_sample() < 0) {
         file_end = eos = 1;
         return 0;
     }
-    if ((mp4.at < mp4.buf_pos || mp4.at >= mp4.buf_pos + mp4.buf_len) && mp4_fill(mp4.at) < 0) {
-        file_end = eos = 1;             /* (said) */
-        return 0;
-    }
-    while (mp4.at >= mp4.buf_pos && mp4.at < mp4.buf_pos + mp4.buf_len) {
-        u32 off = (u32)(mp4.at - mp4.buf_pos), k = mp4.buf_len - off < mp4.left ? mp4.buf_len - off : mp4.left;
+    if (mp4a.on && !mp4a.done && !mp4a.left && mp4a_sample() < 0)
+        mp4a.done = 1;
+    int filled = 0;
+    for (;;) {
+        int audio = mp4a.on && !mp4a.done && mp4a.at < mp4.at;     /* (whichever comes first in the file) */
+        u64 at = audio ? mp4a.at : mp4.at;
+        if (at < mp4.buf_pos || at >= mp4.buf_pos + mp4.buf_len) {
+            if (filled)
+                return 1;               /* (one piece a call) */
+            int r = mp4_fill(at, 0);
+            if (r == -2)
+                return 1;               /* (a network file: its bytes still to come) */
+            if (r < 0) {
+                file_end = eos = 1;     /* (said) */
+                return 0;
+            }
+            filled = 1;
+        }
+        u32 off = (u32)(at - mp4.buf_pos), have = mp4.buf_len - off;
+        if (audio) {
+            u32 k = have < mp4a.left ? have : mp4a.left;
+            if (mp4a.got + k <= sizeof(mp4a.frame))
+                copy(mp4a.frame + mp4a.got, chunk + off, k);
+            mp4a.got += k;
+            mp4a.at += k;
+            mp4a.left -= k;
+            if (mp4a.left)
+                continue;               /* (the frame goes on in the next piece) */
+            put_aac_frame();
+            if (mp4a_sample() < 0)
+                mp4a.done = 1;
+            continue;
+        }
+        u32 k = have < mp4.left ? have : mp4.left;
         mp4_nals(chunk + off, k);
         mp4.at += k;
         mp4.left -= k;
         if (mp4.left)
-            break;                      /* (the sample goes on in the next piece) */
+            continue;                   /* (the sample goes on in the next piece) */
         if (mp4_sample() < 0) {
             file_end = eos = 1;
-            break;
+            return 1;
         }
     }
-    return 1;
 }
 
 /* a piece of the file read and taken apart: 1, 0 the file's end (or a read error: said) */
@@ -1578,9 +1749,11 @@ static int feed(void)
         return 0;
     if (kind == KIND_MP4)
         return mp4_feed();
-    int got = disk_stream_read(chunk, sizeof(chunk));
+    int got = src_read(chunk, sizeof(chunk), 0);
+    if (got == -2)
+        return 1;                       /* (a network file: its bytes still to come) */
     if (got <= 0) {
-        if (got < 0)
+        if (got < 0 && !stop_seen)
             uprintf("play: reading the file failed\n");
         file_end = 1;
         if (kind == KIND_PS)
@@ -1622,8 +1795,49 @@ static int sound_on;
 static s16 pcm[1152], pcm48[1152 * 3 + 8];     /* (16 kHz sound: 1152 samples are 3456 at 48 kHz) */
 static u8 aframe[1800];
 
+/* sound_service's for AAC: frames from aes (each after its 2-byte length) decoded (aac.c), mono, brought to
+   48 kHz -- from the first picture on (the sound and the picture start together) */
+static void aac_service(void)
+{
+    for (int k = 0; k < 4 && pictures_on; k++) {
+        if (fifo_used(&aes) < 2)
+            return;
+        u32 n = aes.buf[aes.rd] | (u32)aes.buf[aes.rd + 1] << 8;
+        if (fifo_used(&aes) < 2 + n)
+            return;
+        u32 out = aac_rate == 48000 ? AAC_FRAME : AAC_FRAME * 48000u / aac_rate + 2;
+        if ((u32)snd_room() < out)
+            return;
+        const u8 *f = aes.buf + aes.rd + 2;
+        aes.rd += 2 + n;
+        u64 t0 = now_ticks();
+        int got = aac_decode(f, n, pcm);
+        u32 us = (u32)(now_ticks() - t0) / (ticks_per_ms() / 1000u);
+        st.aac_us += us;
+        if (us > st.aac_slowest_us)
+            st.aac_slowest_us = us;
+        if (got < 0) {
+            st.audio_bad++;
+            continue;
+        }
+        st.audio_frames++;
+        if (aac_rate == 48000) {
+            snd_write(pcm, got);
+            st.audio_samples += (u32)got;
+        } else {
+            int m = mp2_resample(pcm, got, aac_rate, pcm48);
+            snd_write(pcm48, m);
+            st.audio_samples += (u32)m;
+        }
+    }
+}
+
 static void sound_service(void)
 {
+    if (sound_on && aac_rate) {
+        aac_service();
+        return;
+    }
     if (!sound_on) {
         aes.rd = aes.wr;                /* (not played: dropped -- kept, it would fill its buffer and want_data
                                            would let nothing more be read: 'play -x' never ended) */
@@ -1695,6 +1909,56 @@ static int stop_asked(void)
     if (!stop_seen && stop_key())
         stop_seen = 1;
     return stop_seen;
+}
+
+/* ---- the file's bytes: a disk's (disk.c's reader) or a web server's (netstream.c: 'play https://...') ---- */
+static int net_src;                     /* the file is a URL */
+static int (*net_was_poll)(void);       /* tls.c's poll before this play borrowed it (the browser's) */
+
+/* a network wait's step: the network serviced, the sound fed, the keys looked at: 1 = stop */
+static int src_net_poll(void)
+{
+    eth_service();
+    if (sound_on)
+        sound_service();
+    return stop_asked();
+}
+
+static u64 src_seek(u64 pos)
+{
+    return net_src ? net_stream_seek(pos) : disk_stream_seek(pos);
+}
+
+/* bytes, 0 the end, -1 failed, -2 a network file's not here yet (wait 0) */
+static int src_read(u8 *buf, u32 max, int wait)
+{
+    return net_src ? net_stream_read(buf, max, wait) : disk_stream_read(buf, max);
+}
+
+static int src_open(const char *path, u64 *size)
+{
+    net_src = net_stream_is_url(path);
+    if (!net_src)
+        return disk_stream_open(path, size);
+    net_was_poll = tls_get_poll();
+    net_stream_set_poll(src_net_poll);
+    tls_set_poll(src_net_poll);
+    if (net_stream_open(path, size) == 0)
+        return 0;
+    net_stream_set_poll(0);
+    tls_set_poll(net_was_poll);
+    return -1;
+}
+
+static void src_close(void)
+{
+    if (!net_src) {
+        disk_stream_close();
+        return;
+    }
+    net_stream_close();
+    net_stream_set_poll(0);
+    tls_set_poll(net_was_poll);
 }
 
 /* ---- H.264: the video's NAL units from ves, one at a time, to avc.c ---- */
@@ -1839,6 +2103,9 @@ static void reset_state(void)
     z = (u32 *)&mp4;
     for (u32 i = 0; i < sizeof(mp4) / 4; i++)
         z[i] = 0;
+    mp4a.found = mp4a.on = mp4a.done = 0;
+    aac_rate = 0;
+    pictures_on = 0;
 }
 
 static void show_next(void)
@@ -1882,23 +2149,31 @@ int av_play(int argc, char **argv)
             path = a;
     }
     if (!path) {
-        uprintf("usage: play [-n frames] [-x] [-k] [-v] [-q] [-1] <file.ts|.mpg|.m2v|.264|.mp4>\n");
+        uprintf("usage: play [-n frames] [-x] [-k] [-v] [-q] [-1] <file.ts|.mpg|.m2v|.264|.mp4 | http(s)://...>\n");
         return -1;
     }
-    if (ftp_disk_busy() || http_disk_busy() || smb_disk_busy()) {   /* (disk.c has one reader: taken, their
+    if (!net_stream_is_url(path) && (ftp_disk_busy() || http_disk_busy() || smb_disk_busy())) {   /* (disk.c has one reader: taken, their
                                                        download would end as if the file did) */
         uprintf("play: the FTP server, the web page or the SMB server is moving a file now; try again\n");
         return -1;
     }
     u64 size = 0;
-    if (disk_stream_open(path, &size) < 0)
+    stop_seen = 0;
+    sound_on = 0;                       /* (src_net_poll's: no sound before it is set up) */
+    if (src_open(path, &size) < 0)
         return -1;
     reset_state();
-    stop_seen = 0;
-    int got = disk_stream_read(chunk, sizeof(chunk));
+    int got = src_read(chunk, sizeof(chunk), 1);
+    while (net_src && got > 0 && got < (int)sizeof(chunk)) {   /* (a network read: what has come; a whole piece
+                                                                   for the tests below) */
+        int k = src_read(chunk + got, sizeof(chunk) - (u32)got, 1);
+        if (k <= 0)
+            break;
+        got += k;
+    }
     if (got < 4) {
         uprintf("play: %s: too short\n", path);
-        disk_stream_close();
+        src_close();
         return -1;
     }
     if (chunk[0] == 0x47 && (got < 189 || chunk[188] == 0x47))
@@ -1916,17 +2191,19 @@ int av_play(int argc, char **argv)
     } else {
         uprintf("play: %s: not a transport stream, a program stream, an .mp4 or an MPEG / H.264 video stream\n",
                 path);
-        disk_stream_close();
+        src_close();
         return -1;
     }
+    if (net_src && size == 1ull << 40)
+        size = 0;                       /* (the server did not say) */
     uprintf("play: %s, %u bytes, %s\n", path, (u32)size,
             kind == KIND_TS ? "transport stream" : kind == KIND_PS ? "program stream" : kind == KIND_MP4 ?
             "MP4 / QuickTime file" : video_type == 0x1B ? "H.264 elementary stream" : "MPEG video elementary stream");
     /* (the first chunk taken apart as feed() does) */
     st.bytes_read = (u32)got;
     if (kind == KIND_MP4) {
-        if (mp4_open(size, (u32)got) < 0) {
-            disk_stream_close();
+        if (mp4_open(size ? size : 1ull << 40, (u32)got) < 0) {
+            src_close();
             return -1;
         }
     } else if (kind == KIND_ES)
@@ -1944,6 +2221,21 @@ int av_play(int argc, char **argv)
     ve_reset();
     mp2_reset();
     sound_on = !fast && snd_init(0) == 0;
+    if (kind == KIND_MP4 && mp4a.found && sound_on) {   /* (an .mp4's AAC: aac.c set up, its samples read) */
+        u32 rate = 0, ch = 0;
+        if (aac_mem_size() + 8192u > AV_AAC_SIZE ||
+            aac_open(mp4a.asc, mp4a.asc_n, (void *)KSEG0(AV_AAC_PHYS), (short *)KSEG0(AV_AAC_PHYS + AV_AAC_SIZE - 8192u),
+                     &rate, &ch) < 0)
+            uprintf("play: the AAC decoder refused the sound's set-up: no sound\n");
+        else if (rate < 16000 || rate > 48000)
+            uprintf("play: AAC at %u Hz: not played here (16..48 kHz)\n", rate);
+        else {
+            aac_rate = rate;
+            mp4a.on = 1;
+            if (!quiet)
+                uprintf("sound: AAC, %u Hz, %u channel%s\n", rate, ch, ch == 1 ? "" : "s (played as one)");
+        }
+    }
     if (de_on)
         de_restore();                   /* (a picture 'play -k' left: it goes; the OSD it hid is still owed --
                                            osd_was_on stays as that play found it -- and comes back at this
@@ -1987,6 +2279,7 @@ int av_play(int argc, char **argv)
         if (queued && (fast || !started || now >= next_show)) {
             if (!started) {
                 started = 1;
+                pictures_on = 1;        /* (the sound starts with the picture) */
                 next_show = now;
                 if (h264)                   /* (avc.c described the stream when it set it up) */
                     period_us = avc_info()->frame_us ? avc_info()->frame_us : 40000;
@@ -2100,7 +2393,8 @@ int av_play(int argc, char **argv)
         }
     }
     u32 ms = (u32)(now_ms() - began);
-    disk_stream_close();
+    u32 requests = net_src ? net_stream_requests() : 0;
+    src_close();
     if (sound_on) {
         u64 t = now_ms();
         while (!stopped && snd_room() < 7000 && now_ms() - t < 300)
@@ -2125,9 +2419,15 @@ int av_play(int argc, char **argv)
                 "%u us on average, %u at most; %u with error flags, %u timed out\n", st.pictures, st.types[1],
                 st.types[2], st.types[3], st.skipped, st.shown, ms / 1000, ms % 1000, st.late,
                 st.pictures ? st.total_us / st.pictures : 0, st.slowest_us, st.errors, st.timeouts);
+        if (aac_rate && st.audio_frames)
+            uprintf("AAC: decoding took %u us a frame on average, %u at most\n", st.aac_us / st.audio_frames,
+                    st.aac_slowest_us);
         uprintf("read %u bytes (%u TS packets, %u video continuity errors); sound: %u frames (%u bad), %u samples, "
                 "%u bytes dropped%s\n", st.bytes_read, st.packets, st.cc_errors, st.audio_frames, st.audio_bad,
                 st.audio_samples, st.audio_dropped, sound_on ? "" : " (no sound)");
+        if (requests)
+            uprintf("network: %u request%s to the server (%u KB/s on average)\n", requests, requests > 1 ? "s" : "",
+                    ms >= 1000u ? (st.bytes_read >> 10) / (ms / 1000u) : 0);
         if (st.pictures && h264)
             uprintf("%u slices; the last: status 0x%08x, the macroblock reached 0x%08x\n", avc_stats()->slices,
                     avc_stats()->last_status, avc_stats()->last_mb);

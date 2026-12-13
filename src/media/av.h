@@ -27,9 +27,12 @@
 #define AV_STAGE_SIZE    0x000FF000u
 #define AV_PARAM_PHYS    0x05DFF000u      /* the display engine's parameter block: the scaler's filters (its
                                              +0x1E4 register points here; 0x560 bytes) */
-#define AV_INDEX_PHYS    0x05E00000u      /* an .mp4's video track: its samples' sizes and its chunks' places,
-                                             as its index (moov) has them (2 MB, up to NETLOAD_PHYS) */
-#define AV_INDEX_SIZE    0x00200000u
+#define AV_INDEX_PHYS    0x05E00000u      /* an .mp4's video track -- and its AAC track after it --: their
+                                             samples' sizes and chunks' places, as its index (moov) has them */
+#define AV_INDEX_SIZE    0x001E0000u      /* (1.875 MB) */
+#define AV_AAC_PHYS      0x05FE0000u      /* the AAC decoder's state (aac.c, ~48 KB) and its 8 KB of output
+                                             (128 KB, up to NETLOAD_PHYS) */
+#define AV_AAC_SIZE      0x00020000u
 
 /* 'play [-n frames] [-x] [-k] [-v] [-q] <file>': 0, -1 it could not start */
 int av_play(int argc, char **argv);
